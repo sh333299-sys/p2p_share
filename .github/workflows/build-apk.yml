@@ -23,13 +23,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: 'npm'
 
       - name: Install Dependencies
         run: |
@@ -39,16 +37,16 @@ jobs:
         run: |
           npm run build
 
-      - name: Initialize Android Project
+      - name: Initialize Android Platform
         run: |
           npx cap add android || true
           npx cap sync android
 
-      - name: Build Debug APK
+      - name: Build Debug APK with Gradle
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -56,7 +54,7 @@ jobs:
           name: p2p-share-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release (Optional)
+      - name: Publish Release Asset (Optional)
         uses: softprops/action-gh-release@v2
         continue-on-error: true
         if: startsWith(github.ref, 'refs/heads/main')
