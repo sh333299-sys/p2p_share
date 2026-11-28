@@ -134,22 +134,30 @@ export default function App() {
       const compressed = await compressData(offer);
       setOfferCode(compressed);
 
-      // Create classroom room via local signaling endpoint
+      // 1. Generate 4-digit code immediately so user is never stuck on a spinner
+      const code = Math.floor(1000 + Math.random() * 9000).toString();
+      setRoomCode(code);
+      setStatusMessage(`Pairing Code: ${code}`);
+
+      // 2. Broadcast to local signaling server if available
       try {
-        const res = await fetch("/api/room/create", {
+        fetch("/api/room/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ offer })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setRoomCode(data.code);
-          setStatusMessage(`Pairing Code: ${data.code}`);
-          startPollingForAnswer(data.code);
-        }
-      } catch (err) {
-        console.warn("Signaling API error, fallback to QR", err);
-      }
+          body: JSON.stringify({ code, offer })
+        }).catch(() => {});
+      } catch (e) {}
+
+      // 3. Broadcast to public fallback signaling (works in APK, Vercel, and across networks)
+      try {
+        fetch(`https://ntfy.sh/p2p_share_${code}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "OFFER", offer })
+        }).catch(() => {});
+      } catch (e) {}
+
+      startPollingForAnswer(code);
     } catch (err) {
       console.error("Offer generation failed:", err);
       setStatusMessage("Failed to initialize connection.");
@@ -158,12 +166,40 @@ export default function App() {
 
   const startPollingForAnswer = (code) => {
     clearPolling();
+    let isConnected = false;
+
+    // Listen on public pub-sub (works in APK and Vercel)
+    let eventSource = null;
+    try {
+      if (typeof EventSource !== "undefined") {
+        eventSource = new EventSource(`https://ntfy.sh/p2p_share_${code}/json`);
+        eventSource.onmessage = async (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            const payload = JSON.parse(data.message);
+            if (payload.type === "ANSWER" && !isConnected && peerRef.current) {
+              isConnected = true;
+              if (eventSource) eventSource.close();
+              clearPolling();
+              setStatusMessage("Receiver connected! Establishing link...");
+              await acceptAnswer(peerRef.current, payload.answer);
+              setStep("transferring");
+            }
+          } catch (err) {}
+        };
+      }
+    } catch (e) {}
+
+    // Also poll local server (works when running npm run dev / preview on laptop)
     pollTimerRef.current = setInterval(async () => {
+      if (isConnected) return;
       try {
         const res = await fetch(`/api/room/${code}`);
         if (res.ok) {
           const room = await res.json();
-          if (room.answer) {
+          if (room.answer && !isConnected) {
+            isConnected = true;
+            if (eventSource) eventSource.close();
             clearPolling();
             setStatusMessage("Receiver connected! Establishing link...");
             await acceptAnswer(peerRef.current, room.answer);
@@ -171,7 +207,7 @@ export default function App() {
           }
         }
       } catch (e) {}
-    }, 600);
+    }, 800);
   };
 
   const handleAnswerScanned = async (scannedCode) => {
@@ -233,24 +269,62 @@ export default function App() {
 
     try {
       setStatusMessage(`Connecting to room ${code}...`);
-      const res = await fetch(`/api/room/${code}`);
-      if (!res.ok) {
-        throw new Error("Room code not found");
-      }
-      const room = await res.json();
+      let offer = null;
 
-      setupReceiverPeer(room.offer, async (answer) => {
-        // Send answer back to local signaling server
-        await fetch(`/api/room/${code}/answer`, {
+      // Try local server first (works on laptop local dev)
+      try {
+        const res = await fetch(`/api/room/${code}`);
+        if (res.ok) {
+          const room = await res.json();
+          if (room.offer) offer = room.offer;
+        }
+      } catch (e) {}
+
+      // Fallback to public signaling (works in APK, Vercel, and across networks)
+      if (!offer) {
+        try {
+          const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1`);
+          if (pubRes.ok) {
+            const rawText = await pubRes.text();
+            const lines = rawText.trim().split("\n");
+            for (let i = lines.length - 1; i >= 0; i--) {
+              try {
+                const item = JSON.parse(lines[i]);
+                const payload = JSON.parse(item.message);
+                if (payload.type === "OFFER" && payload.offer) {
+                  offer = payload.offer;
+                  break;
+                }
+              } catch (e) {}
+            }
+          }
+        } catch (e) {}
+      }
+
+      if (!offer) {
+        throw new Error("Room code not found or expired");
+      }
+
+      setupReceiverPeer(offer, async (answer) => {
+        // Send answer to local server
+        fetch(`/api/room/${code}/answer`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ answer })
-        });
-        setStatusMessage("Connected! Waiting for sender to transfer...");
+        }).catch(() => {});
+
+        // Send answer to public signaling
+        fetch(`https://ntfy.sh/p2p_share_${code}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "ANSWER", answer })
+        }).catch(() => {});
+
+        setStatusMessage("Answer sent! Establishing direct link...");
       });
     } catch (err) {
       console.error("Join room failed:", err);
-      alert("Invalid or expired 4-digit code. Please verify the code on the sender screen.");
+      alert("Invalid or expired 4-digit code. Please verify the code or use the QR code.");
       setStatusMessage("Connection failed. Check code and retry.");
     }
   };
@@ -386,46 +460,44 @@ export default function App() {
           <div className="card text-center">
             <h2 className="card-title">Pair with Receiver</h2>
             <p className="card-subtitle">
-              On the other device, click <strong>"Receive Files"</strong> and enter this code:
+              On the receiving device, enter this 4-digit code:
             </p>
 
-            {roomCode ? (
+            {roomCode && (
               <div className="classroom-code-box">
                 <span className="code-digit">{roomCode[0]}</span>
                 <span className="code-digit">{roomCode[1]}</span>
                 <span className="code-digit">{roomCode[2]}</span>
                 <span className="code-digit">{roomCode[3]}</span>
               </div>
-            ) : (
-              <div className="spinner" style={{ margin: "20px auto" }}></div>
             )}
 
-            <p className="text-muted" style={{ fontSize: "13px", marginTop: "12px" }}>
-              Waiting for receiver to connect...
-            </p>
+            <div style={{ margin: "20px 0" }}>
+              <p className="text-muted" style={{ fontSize: "13px", marginBottom: "12px" }}>
+                — OR scan this QR Code with receiver —
+              </p>
+              <QRDisplay
+                data={offerCode}
+                title=""
+                subtitle=""
+              />
+            </div>
 
-            <div style={{ marginTop: "24px", borderTop: "1px solid #374151", paddingTop: "16px" }}>
+            <div style={{ marginTop: "16px", borderTop: "1px solid #374151", paddingTop: "12px" }}>
               <button
-                className="btn btn-ghost btn-sm"
+                className="btn btn-secondary btn-sm"
                 onClick={() => setUseScanner(!useScanner)}
               >
-                {useScanner ? "Hide QR Code" : "Or use QR Code instead"}
+                {useScanner ? "✕ Close Camera" : "📷 Scan Receiver's Answer with Camera"}
               </button>
 
               {useScanner && (
                 <div style={{ marginTop: "16px" }}>
-                  <QRDisplay
-                    data={offerCode}
-                    title="Scan QR Code"
-                    subtitle="Scan with receiver camera if supported"
+                  <QRScanner
+                    title="Scan Receiver's Answer"
+                    subtitle="Point camera at receiver screen"
+                    onScanSuccess={handleAnswerScanned}
                   />
-                  <div style={{ marginTop: "12px" }}>
-                    <QRScanner
-                      title="Scan Receiver's Answer"
-                      subtitle="Point camera at receiver screen"
-                      onScanSuccess={handleAnswerScanned}
-                    />
-                  </div>
                 </div>
               )}
             </div>

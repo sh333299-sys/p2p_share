@@ -2,7 +2,7 @@
 // Handles WebRTC PeerConnection, DataChannel, backpressure streaming, and file reconstruction
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB per chunk (optimal for RTCDataChannel)
-const BUFFER_THRESHOLD = 1024 * 1024; // 1 MB backpressure threshold
+const BUFFER_THRESHOLD = 2 * 1024 * 1024; // 2 MB backpressure threshold for maximum Wi-Fi throughput
 
 const rtcConfig = {
   // Empty iceServers prevents hanging on Google STUN when offline on a mobile hotspot
@@ -116,16 +116,20 @@ export function listenForDataChannel(peer, callbacks = {}) {
         const remainingBytes = Math.max(0, activeFile.size - activeFile.receivedBytes);
         const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
 
-        if (callbacks.onProgress) {
-          callbacks.onProgress({
-            id: activeFile.id,
-            name: activeFile.name,
-            receivedBytes: activeFile.receivedBytes,
-            totalBytes: activeFile.size,
-            percent,
-            speedMBps: speedMBps.toFixed(1),
-            eta
-          });
+        // Throttle React progress updates to ~6 times/sec to prevent freezing the JS thread
+        if (!activeFile.lastProgressUpdate || (now - activeFile.lastProgressUpdate) >= 150 || activeFile.receivedBytes >= activeFile.size) {
+          activeFile.lastProgressUpdate = now;
+          if (callbacks.onProgress) {
+            callbacks.onProgress({
+              id: activeFile.id,
+              name: activeFile.name,
+              receivedBytes: activeFile.receivedBytes,
+              totalBytes: activeFile.size,
+              percent,
+              speedMBps: speedMBps.toFixed(1),
+              eta
+            });
+          }
         }
       }
     };
@@ -244,16 +248,20 @@ export async function sendFile(channel, file, onProgress, isCancelled = () => fa
     const remainingBytes = Math.max(0, file.size - sentBytes);
     const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
 
-    if (onProgress) {
-      onProgress({
-        id: fileId,
-        name: file.name,
-        sentBytes,
-        totalBytes: file.size,
-        percent,
-        speedMBps: speedMBps.toFixed(1),
-        eta
-      });
+    // Throttle progress updates to ~6 times/sec so React state updates don't stall the send pipeline
+    if (!file.lastProgressUpdate || (now - file.lastProgressUpdate) >= 150 || sentBytes >= file.size) {
+      file.lastProgressUpdate = now;
+      if (onProgress) {
+        onProgress({
+          id: fileId,
+          name: file.name,
+          sentBytes,
+          totalBytes: file.size,
+          percent,
+          speedMBps: speedMBps.toFixed(1),
+          eta
+        });
+      }
     }
   }
 

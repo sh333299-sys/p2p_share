@@ -42,6 +42,13 @@ jobs:
           npx cap add android || true
           npx cap sync android
 
+      - name: Configure Android Camera & Network Permissions
+        run: |
+          # Inject CAMERA and Storage permissions into AndroidManifest.xml
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />' android/app/src/main/AndroidManifest.xml
+          # Allow local hotspot/Wi-Fi communication
+          sed -i 's/<application /<application android:usesCleartextTraffic="true" /g' android/app/src/main/AndroidManifest.xml
+
       - name: Build Debug APK with Gradle
         run: |
           cd android
