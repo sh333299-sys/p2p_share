@@ -63,22 +63,38 @@ export default function App() {
     }
   };
 
+  const closeChannels = () => {
+    if (channelRef.current) {
+      if (Array.isArray(channelRef.current)) {
+        channelRef.current.forEach((c) => {
+          try { c.close(); } catch (e) {}
+        });
+      } else {
+        try { channelRef.current.close(); } catch (e) {}
+      }
+      channelRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
       releaseWakeLock();
       clearPolling();
-      if (channelRef.current) channelRef.current.close();
-      if (peerRef.current) peerRef.current.close();
+      closeChannels();
+      if (peerRef.current) {
+        try { peerRef.current.close(); } catch (e) {}
+      }
     };
   }, []);
 
   const resetAll = () => {
     releaseWakeLock();
     clearPolling();
-    if (channelRef.current) channelRef.current.close();
-    if (peerRef.current) peerRef.current.close();
+    closeChannels();
+    if (peerRef.current) {
+      try { peerRef.current.close(); } catch (e) {}
+    }
     peerRef.current = null;
-    channelRef.current = null;
     cancelTransferRef.current = false;
 
     setRole(null);
