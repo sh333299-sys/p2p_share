@@ -51,7 +51,7 @@ export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
   return channels;
 }
 
-// RECEIVER: Listens for incoming parallel data channels
+// RECEIVER: Listens for incoming parallel data channels with Direct-to-Disk OPFS Streaming
 export function listenForDataChannel(peer, callbacks = {}) {
   let activeFile = null;
   let lastTime = Date.now();
@@ -80,7 +80,7 @@ export function listenForDataChannel(peer, callbacks = {}) {
       if (callbacks.onError) callbacks.onError(err);
     };
 
-    channel.onmessage = (event) => {
+    channel.onmessage = async (event) => {
       // 1. Handle JSON Control Messages
       if (typeof event.data === "string") {
         try {
@@ -92,17 +92,35 @@ export function listenForDataChannel(peer, callbacks = {}) {
               size: msg.size,
               mimeType: msg.mimeType || "application/octet-stream",
               totalChunks: msg.totalChunks,
+              chunkSize: msg.chunkSize || CHUNK_SIZE,
               chunks: new Array(msg.totalChunks),
               receivedChunksCount: 0,
               receivedBytes: 0,
               startTime: Date.now(),
-              lastProgressUpdate: 0
+              lastProgressUpdate: 0,
+              opfsHandle: null,
+              opfsWritable: null,
+              writePromises: []
             };
+
+            // Initialize Direct-to-Disk OPFS streaming for zero RAM consumption & zero 100% pause
+            try {
+              if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.getDirectory) {
+                const root = await navigator.storage.getDirectory();
+                const tempName = `p2p_${Date.now()}_${msg.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+                activeFile.opfsHandle = await root.getFileHandle(tempName, { create: true });
+                activeFile.opfsWritable = await activeFile.opfsHandle.createWritable();
+              }
+            } catch (err) {
+              console.warn("OPFS direct-to-disk unavailable, using RAM fallback:", err);
+              activeFile.opfsWritable = null;
+            }
+
             lastTime = Date.now();
             lastBytes = 0;
             if (callbacks.onFileStart) callbacks.onFileStart(activeFile);
           } else if (msg.type === "FILE_END" && activeFile) {
-            finishActiveFile();
+            await finishActiveFile();
           }
         } catch (e) {
           console.error("Error parsing control message:", e);
@@ -119,9 +137,20 @@ export function listenForDataChannel(peer, callbacks = {}) {
         const payload = event.data.slice(4);
 
         if (!activeFile.chunks[chunkIndex]) {
-          activeFile.chunks[chunkIndex] = payload;
           activeFile.receivedChunksCount++;
           activeFile.receivedBytes += payload.byteLength;
+
+          // Stream directly to physical disk if OPFS writable is available
+          if (activeFile.opfsWritable) {
+            activeFile.chunks[chunkIndex] = true;
+            const pos = chunkIndex * activeFile.chunkSize;
+            activeFile.writePromises.push(
+              activeFile.opfsWritable.write({ type: "write", position: pos, data: payload }).catch(() => {})
+            );
+          } else {
+            // RAM fallback for older browsers
+            activeFile.chunks[chunkIndex] = payload;
+          }
 
           const now = Date.now();
           const deltaSec = (now - lastTime) / 1000;
@@ -154,18 +183,34 @@ export function listenForDataChannel(peer, callbacks = {}) {
 
           // Auto-finish if all chunks have arrived
           if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
-            finishActiveFile();
+            await finishActiveFile();
           }
         }
       }
     };
   };
 
-  function finishActiveFile() {
+  async function finishActiveFile() {
     if (!activeFile || activeFile.finished) return;
     activeFile.finished = true;
 
-    const blob = new Blob(activeFile.chunks, { type: activeFile.mimeType });
+    let blob = null;
+
+    if (activeFile.opfsWritable) {
+      try {
+        await Promise.all(activeFile.writePromises);
+        await activeFile.opfsWritable.close();
+        const diskFile = await activeFile.opfsHandle.getFile();
+        blob = diskFile.slice(0, activeFile.size, activeFile.mimeType);
+      } catch (err) {
+        console.warn("OPFS close failed, using memory fallback:", err);
+      }
+    }
+
+    if (!blob) {
+      blob = new Blob(activeFile.chunks.filter((c) => c instanceof ArrayBuffer), { type: activeFile.mimeType });
+    }
+
     const fileResult = {
       id: activeFile.id,
       name: activeFile.name,
