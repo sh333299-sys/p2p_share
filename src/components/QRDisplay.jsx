@@ -2,7 +2,14 @@
 import React, { useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 
-export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepLabel }) {
+export default function QRDisplay({
+  data,
+  title,
+  subtitle,
+  onNextStep,
+  nextStepLabel,
+  embedded = false
+}) {
   const [copied, setCopied] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
 
@@ -11,12 +18,15 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
     if (!data) return;
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(data).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2500);
-      }).catch(() => {
-        fallbackCopy(data);
-      });
+      navigator.clipboard
+        .writeText(data)
+        .then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2500);
+        })
+        .catch(() => {
+          fallbackCopy(data);
+        });
     } else {
       fallbackCopy(data);
     }
@@ -46,7 +56,7 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
   };
 
   return (
-    <div className="card qr-card">
+    <div className={embedded ? "qr-embedded" : "card qr-card"}>
       {title && <h2 className="card-title">{title}</h2>}
       {subtitle && <p className="card-subtitle">{subtitle}</p>}
 
@@ -55,11 +65,12 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
           <div className="qr-box">
             <QRCodeSVG
               value={data}
-              size={260}
+              size={220}
               level="L"
               includeMargin={true}
               bgColor="#ffffff"
               fgColor="#111827"
+              style={{ width: "100%", height: "auto", maxWidth: "220px", display: "block" }}
             />
           </div>
         ) : (
@@ -71,11 +82,12 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
       </div>
 
       <div className="qr-actions">
-        <button className="btn btn-secondary btn-sm" onClick={handleCopy}>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={handleCopy}>
           {copied ? "✓ Copied!" : "📋 Copy Code"}
         </button>
 
         <button
+          type="button"
           className="btn btn-ghost btn-sm"
           onClick={() => setShowRaw(!showRaw)}
         >
@@ -83,7 +95,7 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
         </button>
 
         {onNextStep && (
-          <button className="btn btn-primary" onClick={onNextStep}>
+          <button type="button" className="btn btn-primary" onClick={onNextStep}>
             {nextStepLabel || "Next Step →"}
           </button>
         )}
@@ -108,7 +120,8 @@ export default function QRDisplay({ data, title, subtitle, onNextStep, nextStepL
               padding: "8px",
               fontSize: "11px",
               fontFamily: "monospace",
-              resize: "none"
+              resize: "none",
+              boxSizing: "border-box"
             }}
           />
         </div>

@@ -32,12 +32,21 @@ function localSignalingPlugin() {
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
         try {
-          const { offer } = JSON.parse(body);
-          // Generate simple 4-digit classroom code (1000 - 9999)
-          let code;
-          do {
-            code = Math.floor(1000 + Math.random() * 9000).toString();
-          } while (rooms.has(code));
+          const parsed = JSON.parse(body);
+          const offer = parsed.offer;
+          // Use the client-provided 4-digit code if valid, otherwise generate one
+          let code = parsed.code ? String(parsed.code).trim() : "";
+          if (!/^\d{4}$/.test(code)) {
+            do {
+              code = Math.floor(1000 + Math.random() * 9000).toString();
+            } while (rooms.has(code));
+          }
+
+          // Clean up rooms older than 15 minutes
+          const cutoff = Date.now() - 15 * 60 * 1000;
+          for (const [k, v] of rooms.entries()) {
+            if (v.createdAt < cutoff) rooms.delete(k);
+          }
 
           rooms.set(code, { offer, answer: null, createdAt: Date.now() });
           sendJson({ code });
@@ -92,14 +101,21 @@ function localSignalingPlugin() {
   };
 }
 
+const buildNumber = Number(process.env.GITHUB_RUN_NUMBER || 0);
+const appVersion = `1.0.${buildNumber}`;
+
 export default defineConfig({
   plugins: [react(), localSignalingPlugin()],
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __BUILD_NUMBER__: buildNumber
+  },
   server: {
     host: true,
-    port: 5173,
+    port: 5173
   },
   preview: {
     host: true,
-    port: 5173,
+    port: 5173
   }
 });

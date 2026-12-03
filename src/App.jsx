@@ -1,4 +1,5 @@
 // src/App.jsx
+/* global __APP_VERSION__, __BUILD_NUMBER__ */
 import React, { useState, useRef, useEffect } from "react";
 import QRDisplay from "./components/QRDisplay";
 import QRScanner from "./components/QRScanner";
@@ -15,14 +16,19 @@ import {
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
 
+const CURRENT_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
+const CURRENT_BUILD = typeof __BUILD_NUMBER__ !== "undefined" ? __BUILD_NUMBER__ : 0;
+const REPO_RELEASES_API = "https://api.github.com/repos/sh333299-sys/p2p_share/releases/latest";
+
 export default function App() {
   const [role, setRole] = useState(null); // 'send' | 'receive' | null
   const [step, setStep] = useState(null); // sender: 'pick_files' | 'show_code' | 'transferring'
-                                          // receiver: 'enter_code' | 'transferring'
+                                          // receiver: 'enter_code' | 'show_answer' | 'transferring'
 
   const [files, setFiles] = useState([]);
   const [roomCode, setRoomCode] = useState(null);
   const [inputCode, setInputCode] = useState("");
+  const [isJoining, setIsJoining] = useState(false);
   const [offerCode, setOfferCode] = useState(null);
   const [answerCode, setAnswerCode] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -33,11 +39,19 @@ export default function App() {
   const [completedFiles, setCompletedFiles] = useState([]);
   const [isFinished, setIsFinished] = useState(false);
 
+  // In-app update state
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateNote, setUpdateNote] = useState("");
+
   const peerRef = useRef(null);
   const channelRef = useRef(null);
   const pollTimerRef = useRef(null);
+  const eventSourceRef = useRef(null);
+  const linkWatchdogRef = useRef(null);
   const cancelTransferRef = useRef(false);
   const wakeLockRef = useRef(null);
+  const isConnectedRef = useRef(false);
 
   const requestWakeLock = async () => {
     try {
@@ -61,28 +75,88 @@ export default function App() {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    if (eventSourceRef.current) {
+      try {
+        eventSourceRef.current.close();
+      } catch (e) {}
+      eventSourceRef.current = null;
+    }
+    if (linkWatchdogRef.current) {
+      clearTimeout(linkWatchdogRef.current);
+      linkWatchdogRef.current = null;
+    }
   };
 
   const closeChannels = () => {
     if (channelRef.current) {
       if (Array.isArray(channelRef.current)) {
         channelRef.current.forEach((c) => {
-          try { c.close(); } catch (e) {}
+          try {
+            c.close();
+          } catch (e) {}
         });
       } else {
-        try { channelRef.current.close(); } catch (e) {}
+        try {
+          channelRef.current.close();
+        } catch (e) {}
       }
       channelRef.current = null;
     }
   };
 
+  // Silent background check for app updates when internet is available
+  const checkForUpdates = async (manual = false) => {
+    if (manual) {
+      setCheckingUpdate(true);
+      setUpdateNote("");
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(REPO_RELEASES_API, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        if (manual) setUpdateNote("Could not check for updates right now.");
+        return;
+      }
+
+      const rel = await res.json();
+      const match = rel.tag_name && rel.tag_name.match(/(\d+)$/);
+      const latestBuild = match ? Number(match[1]) : 0;
+      const apkAsset = rel.assets && rel.assets.find((a) => a.name && a.name.endsWith(".apk"));
+      const downloadUrl = apkAsset ? apkAsset.browser_download_url : rel.html_url;
+
+      if (latestBuild > CURRENT_BUILD && downloadUrl) {
+        setUpdateInfo({
+          version: `1.0.${latestBuild}`,
+          buildNumber: latestBuild,
+          downloadUrl,
+          releaseUrl: rel.html_url
+        });
+        if (manual) setUpdateNote(`Update v1.0.${latestBuild} is available!`);
+      } else if (manual) {
+        setUpdateNote(`You are up to date (v${CURRENT_VERSION}).`);
+      }
+    } catch (e) {
+      if (manual) {
+        setUpdateNote("Offline — connect to internet only when checking for updates.");
+      }
+    } finally {
+      if (manual) setCheckingUpdate(false);
+    }
+  };
+
   useEffect(() => {
+    checkForUpdates(false);
     return () => {
       releaseWakeLock();
       clearPolling();
       closeChannels();
       if (peerRef.current) {
-        try { peerRef.current.close(); } catch (e) {}
+        try {
+          peerRef.current.close();
+        } catch (e) {}
       }
     };
   }, []);
@@ -92,16 +166,20 @@ export default function App() {
     clearPolling();
     closeChannels();
     if (peerRef.current) {
-      try { peerRef.current.close(); } catch (e) {}
+      try {
+        peerRef.current.close();
+      } catch (e) {}
     }
     peerRef.current = null;
     cancelTransferRef.current = false;
+    isConnectedRef.current = false;
 
     setRole(null);
     setStep(null);
     setFiles([]);
     setRoomCode(null);
     setInputCode("");
+    setIsJoining(false);
     setOfferCode(null);
     setAnswerCode(null);
     setIsConnected(false);
@@ -110,6 +188,18 @@ export default function App() {
     setCurrentTransfer(null);
     setCompletedFiles([]);
     setIsFinished(false);
+  };
+
+  const handlePeerStateChange = (state) => {
+    if (state === "checking" || state === "connecting") {
+      setStatusMessage("Establishing direct Wi-Fi link...");
+    } else if (state === "failed") {
+      setStatusMessage(
+        "Direct Wi-Fi link failed. Ensure both devices are on the same Hotspot/Wi-Fi (no AP isolation) or scan QR."
+      );
+    } else if (state === "disconnected" && isConnectedRef.current) {
+      setStatusMessage("Peer disconnected.");
+    }
   };
 
   // ==================== SENDER FLOW ====================
@@ -124,18 +214,20 @@ export default function App() {
     setStatusMessage("Generating 4-digit code...");
 
     try {
-      const peer = createPeerConnection();
+      const peer = createPeerConnection(handlePeerStateChange);
       peerRef.current = peer;
 
-      const channel = setupDataChannel(peer, "p2p-transfer", {
-        onOpen: () => {
+      const channels = setupDataChannel(peer, "p2p-transfer", {
+        onOpen: (openChannels) => {
           clearPolling();
+          isConnectedRef.current = true;
           setIsConnected(true);
           setStatusMessage("Connected! Sending files...");
           requestWakeLock();
-          startSendingFiles(channel);
+          startSendingFiles(openChannels);
         },
         onClose: () => {
+          isConnectedRef.current = false;
           setIsConnected(false);
           setStatusMessage("Connection closed.");
         },
@@ -144,34 +236,30 @@ export default function App() {
           setStatusMessage("Transfer error occurred.");
         }
       });
-      channelRef.current = channel;
+      channelRef.current = channels;
 
       const offer = await createOffer(peer);
       const compressed = await compressData(offer);
       setOfferCode(compressed);
 
-      // 1. Generate 4-digit code immediately so user is never stuck on a spinner
+      // Generate 4-digit code immediately so UI is instant
       const code = Math.floor(1000 + Math.random() * 9000).toString();
       setRoomCode(code);
-      setStatusMessage(`Pairing Code: ${code}`);
+      setStatusMessage(`Pairing Code: ${code} — Waiting for receiver...`);
 
-      // 2. Broadcast to local signaling server if available
-      try {
-        fetch("/api/room/create", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, offer })
-        }).catch(() => {});
-      } catch (e) {}
+      // Broadcast offer to local signaling server (if running npm run dev/preview)
+      fetch("/api/room/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, offer })
+      }).catch(() => {});
 
-      // 3. Broadcast to public fallback signaling (works in APK, Vercel, and across networks)
-      try {
-        fetch(`https://ntfy.sh/p2p_share_${code}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ type: "OFFER", offer })
-        }).catch(() => {});
-      } catch (e) {}
+      // Broadcast offer to public pub-sub fallback (works across APK & Vercel)
+      fetch(`https://ntfy.sh/p2p_share_${code}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "OFFER", offer })
+      }).catch(() => {});
 
       startPollingForAnswer(code);
     } catch (err) {
@@ -182,48 +270,85 @@ export default function App() {
 
   const startPollingForAnswer = (code) => {
     clearPolling();
-    let isConnected = false;
+    let answerHandled = false;
 
-    // Listen on public pub-sub (works in APK and Vercel)
-    let eventSource = null;
+    const processAnswer = async (answer) => {
+      if (answerHandled || !peerRef.current || !answer) return;
+      answerHandled = true;
+      clearPolling();
+      try {
+        setStatusMessage("Receiver found! Establishing direct Wi-Fi link...");
+        await acceptAnswer(peerRef.current, answer);
+
+        linkWatchdogRef.current = setTimeout(() => {
+          if (!isConnectedRef.current) {
+            setStatusMessage(
+              "Still connecting... Make sure both devices are on the same Wi-Fi or Mobile Hotspot."
+            );
+          }
+        }, 10000);
+      } catch (err) {
+        console.error("acceptAnswer failed:", err);
+        answerHandled = false;
+        setStatusMessage("Handshake error. Please cancel and try again.");
+      }
+    };
+
+    // 1. Live SSE stream via ntfy.sh (instant when online)
     try {
       if (typeof EventSource !== "undefined") {
-        eventSource = new EventSource(`https://ntfy.sh/p2p_share_${code}/json`);
-        eventSource.onmessage = async (e) => {
+        const es = new EventSource(`https://ntfy.sh/p2p_share_${code}/json?since=all`);
+        eventSourceRef.current = es;
+        es.onmessage = (e) => {
           try {
             const data = JSON.parse(e.data);
+            if (!data.message) return;
             const payload = JSON.parse(data.message);
-            if (payload.type === "ANSWER" && !isConnected && peerRef.current) {
-              isConnected = true;
-              if (eventSource) eventSource.close();
-              clearPolling();
-              setStatusMessage("Receiver connected! Establishing link...");
-              await acceptAnswer(peerRef.current, payload.answer);
-              setStep("transferring");
+            if (payload.type === "ANSWER" && payload.answer) {
+              processAnswer(payload.answer);
             }
           } catch (err) {}
         };
       }
     } catch (e) {}
 
-    // Also poll local server (works when running npm run dev / preview on laptop)
+    // 2. Active polling fallback (local server + ntfy.sh poll) so dropped SSE never stalls
     pollTimerRef.current = setInterval(async () => {
-      if (isConnected) return;
+      if (answerHandled) return;
+
+      // Check local Vite server
       try {
         const res = await fetch(`/api/room/${code}`);
         if (res.ok) {
           const room = await res.json();
-          if (room.answer && !isConnected) {
-            isConnected = true;
-            if (eventSource) eventSource.close();
-            clearPolling();
-            setStatusMessage("Receiver connected! Establishing link...");
-            await acceptAnswer(peerRef.current, room.answer);
-            setStep("transferring");
+          if (room.answer) {
+            await processAnswer(room.answer);
+            return;
           }
         }
       } catch (e) {}
-    }, 800);
+
+      // Check ntfy.sh poll
+      try {
+        const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1&since=all`);
+        if (pubRes.ok) {
+          const rawText = await pubRes.text();
+          const lines = rawText.trim().split("\n");
+          for (let i = lines.length - 1; i >= 0; i--) {
+            if (!lines[i]) continue;
+            try {
+              const item = JSON.parse(lines[i]);
+              if (!item.message) continue;
+              const payload = JSON.parse(item.message);
+              if (payload.type === "ANSWER" && payload.answer) {
+                await processAnswer(payload.answer);
+                return;
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (e) {}
+    }, 1000);
   };
 
   const handleAnswerScanned = async (scannedCode) => {
@@ -232,14 +357,13 @@ export default function App() {
       setStatusMessage("Connecting to receiver...");
       const answer = await decompressData(scannedCode);
       await acceptAnswer(peerRef.current, answer);
-      setStep("transferring");
     } catch (err) {
       console.error("Failed to process receiver answer:", err);
       alert("Invalid QR Code. Please scan the receiver's code again.");
     }
   };
 
-  const startSendingFiles = async (channel) => {
+  const startSendingFiles = async (channels) => {
     setStep("transferring");
     cancelTransferRef.current = false;
 
@@ -249,7 +373,7 @@ export default function App() {
 
       try {
         await sendFile(
-          channel,
+          channels,
           file,
           (progress) => {
             setCurrentTransfer(progress);
@@ -263,6 +387,7 @@ export default function App() {
         ]);
       } catch (e) {
         console.error("Error sending file:", file.name, e);
+        setStatusMessage("Transfer interrupted.");
         break;
       }
     }
@@ -281,31 +406,42 @@ export default function App() {
   const handleConnectWithCode = async (e) => {
     e.preventDefault();
     const code = inputCode.trim();
-    if (!code) return;
+    if (code.length !== 4 || isJoining) return;
 
+    setIsJoining(true);
     try {
-      setStatusMessage(`Connecting to room ${code}...`);
+      setStatusMessage(`Looking up room ${code}...`);
       let offer = null;
 
-      // Try local server first (works on laptop local dev)
+      // 1. Try local server first (works offline on laptop Vite server)
       try {
-        const res = await fetch(`/api/room/${code}`);
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 1800);
+        const res = await fetch(`/api/room/${code}`, { signal: controller.signal });
+        clearTimeout(t);
         if (res.ok) {
           const room = await res.json();
           if (room.offer) offer = room.offer;
         }
       } catch (e) {}
 
-      // Fallback to public signaling (works in APK, Vercel, and across networks)
+      // 2. Fallback to public signaling (works in APK, Vercel, and across networks)
       if (!offer) {
         try {
-          const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1`);
+          const controller = new AbortController();
+          const t = setTimeout(() => controller.abort(), 5000);
+          const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1&since=all`, {
+            signal: controller.signal
+          });
+          clearTimeout(t);
           if (pubRes.ok) {
             const rawText = await pubRes.text();
             const lines = rawText.trim().split("\n");
             for (let i = lines.length - 1; i >= 0; i--) {
+              if (!lines[i]) continue;
               try {
                 const item = JSON.parse(lines[i]);
+                if (!item.message) continue;
                 const payload = JSON.parse(item.message);
                 if (payload.type === "OFFER" && payload.offer) {
                   offer = payload.offer;
@@ -318,46 +454,67 @@ export default function App() {
       }
 
       if (!offer) {
-        throw new Error("Room code not found or expired");
+        throw new Error("Room code not found or offline");
       }
 
-      setupReceiverPeer(offer, async (answer) => {
-        // Send answer to local server
-        fetch(`/api/room/${code}/answer`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ answer })
-        }).catch(() => {});
+      setStatusMessage("Generating connection answer...");
+      await setupReceiverPeer(offer, async (answer) => {
+        const results = await Promise.allSettled([
+          fetch(`/api/room/${code}/answer`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ answer })
+          }),
+          fetch(`https://ntfy.sh/p2p_share_${code}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ type: "ANSWER", answer })
+          })
+        ]);
 
-        // Send answer to public signaling
-        fetch(`https://ntfy.sh/p2p_share_${code}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ type: "ANSWER", answer })
-        }).catch(() => {});
+        const anyOk = results.some((r) => r.status === "fulfilled" && r.value && r.value.ok);
+        if (!anyOk) {
+          throw new Error("Could not deliver answer to sender");
+        }
 
-        setStatusMessage("Answer sent! Establishing direct link...");
+        setStatusMessage("Answer sent! Establishing direct Wi-Fi link...");
+        linkWatchdogRef.current = setTimeout(() => {
+          if (!isConnectedRef.current) {
+            setStatusMessage(
+              "Still connecting... Make sure both devices are on the same Wi-Fi/Hotspot (or use QR Code below)."
+            );
+          }
+        }, 10000);
       });
     } catch (err) {
       console.error("Join room failed:", err);
-      alert("Invalid or expired 4-digit code. Please verify the code or use the QR code.");
-      setStatusMessage("Connection failed. Check code and retry.");
+      setStatusMessage(
+        "Could not connect with 4-digit code. Check code, or use QR Code below when completely offline."
+      );
+      alert(
+        "Could not find room or send reply. Check the 4-digit code, or tap 'Or scan QR code' below if both devices have no internet."
+      );
+    } finally {
+      setIsJoining(false);
     }
   };
 
   const setupReceiverPeer = async (offerSdp, onAnswerReady) => {
-    const peer = createPeerConnection();
+    const peer = createPeerConnection(handlePeerStateChange);
     peerRef.current = peer;
 
     listenForDataChannel(peer, {
       onOpen: (channel) => {
+        clearPolling();
         channelRef.current = channel;
+        isConnectedRef.current = true;
         setIsConnected(true);
         setStep("transferring");
         setStatusMessage("Connected! Receiving files...");
         requestWakeLock();
       },
       onClose: () => {
+        isConnectedRef.current = false;
         setIsConnected(false);
         setStatusMessage("Connection closed.");
       },
@@ -388,11 +545,12 @@ export default function App() {
     });
 
     const answer = await createAnswer(peer, offerSdp);
+    const compressed = await compressData(answer);
+    setAnswerCode(compressed);
+
     if (onAnswerReady) {
       await onAnswerReady(answer);
     }
-    const compressed = await compressData(answer);
-    setAnswerCode(compressed);
   };
 
   const handleOfferScanned = async (scannedCode) => {
@@ -401,6 +559,7 @@ export default function App() {
       const offer = await decompressData(scannedCode);
       await setupReceiverPeer(offer);
       setStep("show_answer");
+      setStatusMessage("Show this QR code to the sender to finish pairing");
     } catch (err) {
       console.error("Failed to process sender offer:", err);
       alert("Invalid QR Code.");
@@ -420,11 +579,29 @@ export default function App() {
         </div>
 
         {role && (
-          <button className="btn btn-ghost" onClick={resetAll}>
+          <button type="button" className="btn btn-ghost" onClick={resetAll}>
             ✕ Cancel
           </button>
         )}
       </header>
+
+      {/* In-App Update Banner */}
+      {updateInfo && (
+        <div className="update-banner">
+          <div className="update-banner-text">
+            <strong>✨ Update Available (v{updateInfo.version})</strong>
+            <span>New improvements and fixes are ready to install.</span>
+          </div>
+          <a
+            href={updateInfo.downloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary btn-sm"
+          >
+            ⬇ Update Now
+          </a>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <main className="content">
@@ -433,7 +610,10 @@ export default function App() {
           <div className="role-selector">
             <div className="welcome-banner">
               <h2>Direct Device-to-Device Sharing</h2>
-              <p>Transfer files between phones, tablets, and laptops over local Wi-Fi or Hotspot without internet.</p>
+              <p>
+                Transfer files between phones, tablets, and laptops over local Wi-Fi or Hotspot
+                without internet.
+              </p>
             </div>
 
             <div className="action-cards">
@@ -441,15 +621,32 @@ export default function App() {
                 <div className="card-avatar send-avatar">📤</div>
                 <h3>Send Files</h3>
                 <p>Select files and generate an instant 4-digit code to connect</p>
-                <button className="btn btn-primary full-width">Send</button>
+                <button type="button" className="btn btn-primary full-width">
+                  Send
+                </button>
               </div>
 
               <div className="action-card" onClick={startReceiverFlow}>
                 <div className="card-avatar receive-avatar">📥</div>
                 <h3>Receive Files</h3>
                 <p>Enter the 4-digit code from the sender to start receiving</p>
-                <button className="btn btn-secondary full-width">Receive</button>
+                <button type="button" className="btn btn-secondary full-width">
+                  Receive
+                </button>
               </div>
+            </div>
+
+            <div className="app-footer">
+              <span className="text-muted">Version v{CURRENT_VERSION}</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => checkForUpdates(true)}
+                disabled={checkingUpdate}
+              >
+                {checkingUpdate ? "Checking..." : "🔄 Check for Update"}
+              </button>
+              {updateNote && <p className="update-note">{updateNote}</p>}
             </div>
           </div>
         )}
@@ -475,33 +672,30 @@ export default function App() {
         {role === "send" && step === "show_code" && (
           <div className="card text-center">
             <h2 className="card-title">Pair with Receiver</h2>
-            <p className="card-subtitle">
-              On the receiving device, enter this 4-digit code:
-            </p>
+            <p className="card-subtitle">On the receiving device, enter this 4-digit code:</p>
 
-            {roomCode && (
+            {roomCode ? (
               <div className="classroom-code-box">
                 <span className="code-digit">{roomCode[0]}</span>
                 <span className="code-digit">{roomCode[1]}</span>
                 <span className="code-digit">{roomCode[2]}</span>
                 <span className="code-digit">{roomCode[3]}</span>
               </div>
+            ) : (
+              <div className="spinner" style={{ margin: "20px auto" }}></div>
             )}
 
-            <div style={{ margin: "20px 0" }}>
+            <div className="qr-divider">
               <p className="text-muted" style={{ fontSize: "13px", marginBottom: "12px" }}>
                 — OR scan this QR Code with receiver —
               </p>
-              <QRDisplay
-                data={offerCode}
-                title=""
-                subtitle=""
-              />
+              <QRDisplay data={offerCode} embedded={true} />
             </div>
 
             <div style={{ marginTop: "16px", borderTop: "1px solid #374151", paddingTop: "12px" }}>
               <button
-                className="btn btn-secondary btn-sm"
+                type="button"
+                className="btn btn-secondary btn-sm full-width"
                 onClick={() => setUseScanner(!useScanner)}
               >
                 {useScanner ? "✕ Close Camera" : "📷 Scan Receiver's Answer with Camera"}
@@ -513,6 +707,7 @@ export default function App() {
                     title="Scan Receiver's Answer"
                     subtitle="Point camera at receiver screen"
                     onScanSuccess={handleAnswerScanned}
+                    embedded={true}
                   />
                 </div>
               )}
@@ -524,15 +719,14 @@ export default function App() {
         {role === "receive" && step === "enter_code" && (
           <div className="card text-center">
             <h2 className="card-title">Enter 4-Digit Code</h2>
-            <p className="card-subtitle">
-              Look at the sender's screen and enter the 4-digit code:
-            </p>
+            <p className="card-subtitle">Look at the sender's screen and enter the 4-digit code:</p>
 
-            <form onSubmit={handleConnectWithCode} style={{ maxWidth: "320px", margin: "20px auto 0" }}>
+            <form onSubmit={handleConnectWithCode} className="code-entry-form">
               <input
                 type="text"
+                inputMode="numeric"
                 pattern="[0-9]*"
-                maxLength="4"
+                maxLength={4}
                 className="input-field code-input"
                 placeholder="• • • •"
                 value={inputCode}
@@ -544,14 +738,15 @@ export default function App() {
                 type="submit"
                 className="btn btn-primary btn-lg full-width"
                 style={{ marginTop: "16px" }}
-                disabled={inputCode.length !== 4}
+                disabled={inputCode.length !== 4 || isJoining}
               >
-                Connect & Receive 🚀
+                {isJoining ? "Connecting..." : "Connect & Receive 🚀"}
               </button>
             </form>
 
             <div style={{ marginTop: "24px", borderTop: "1px solid #374151", paddingTop: "16px" }}>
               <button
+                type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => setUseScanner(!useScanner)}
               >
@@ -564,6 +759,7 @@ export default function App() {
                     title="Scan Sender's QR Code"
                     subtitle="Point camera at sender screen"
                     onScanSuccess={handleOfferScanned}
+                    embedded={true}
                   />
                 </div>
               )}

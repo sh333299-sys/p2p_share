@@ -6,11 +6,26 @@ const BUFFER_THRESHOLD = 4 * 1024 * 1024; // 4 MB backpressure threshold per cha
 const NUM_CHANNELS = 4; // 4 Parallel DataChannels for multi-core network striping
 
 const rtcConfig = {
-  iceServers: []
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" }
+  ]
 };
 
-export function createPeerConnection() {
-  return new RTCPeerConnection(rtcConfig);
+export function createPeerConnection(onStateChange) {
+  const peer = new RTCPeerConnection(rtcConfig);
+
+  if (onStateChange) {
+    peer.oniceconnectionstatechange = () => {
+      onStateChange(peer.iceConnectionState);
+    };
+    peer.onconnectionstatechange = () => {
+      if (peer.connectionState) {
+        onStateChange(peer.connectionState);
+      }
+    };
+  }
+
+  return peer;
 }
 
 // SENDER: Creates 4 parallel DataChannels for high-speed multi-lane striping
@@ -54,10 +69,72 @@ export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
 // RECEIVER: Listens for incoming parallel data channels with Direct-to-Disk OPFS Streaming
 export function listenForDataChannel(peer, callbacks = {}) {
   let activeFile = null;
+  let pendingChunks = []; // Buffer chunks if a parallel lane delivers before FILE_START
   let lastTime = Date.now();
   let lastBytes = 0;
   let openCount = 0;
   const receivedChannels = [];
+
+  async function processChunkBuffer(buffer) {
+    if (!activeFile || buffer.byteLength < 4) return;
+
+    const view = new DataView(buffer);
+    const chunkIndex = view.getUint32(0, false);
+    const payload = buffer.slice(4);
+
+    if (!activeFile.chunks[chunkIndex]) {
+      activeFile.receivedChunksCount++;
+      activeFile.receivedBytes += payload.byteLength;
+
+      // Stream directly to physical disk if OPFS writable is available
+      if (activeFile.opfsWritable) {
+        activeFile.chunks[chunkIndex] = true;
+        const pos = chunkIndex * activeFile.chunkSize;
+        activeFile.writePromises.push(
+          activeFile.opfsWritable.write({ type: "write", position: pos, data: payload }).catch(() => {})
+        );
+      } else {
+        activeFile.chunks[chunkIndex] = payload;
+      }
+
+      const now = Date.now();
+      const deltaSec = (now - lastTime) / 1000;
+      let speedMBps = 0;
+      if (deltaSec >= 0.5) {
+        speedMBps = ((activeFile.receivedBytes - lastBytes) / (1024 * 1024)) / deltaSec;
+        lastTime = now;
+        lastBytes = activeFile.receivedBytes;
+      }
+
+      const percent = Math.min(100, Math.round((activeFile.receivedBytes / activeFile.size) * 100));
+      const remainingBytes = Math.max(0, activeFile.size - activeFile.receivedBytes);
+      const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
+
+      // Throttle UI progress updates to ~6 times/sec to keep receiver CPU free
+      if (
+        !activeFile.lastProgressUpdate ||
+        now - activeFile.lastProgressUpdate >= 150 ||
+        activeFile.receivedChunksCount >= activeFile.totalChunks
+      ) {
+        activeFile.lastProgressUpdate = now;
+        if (callbacks.onProgress) {
+          callbacks.onProgress({
+            id: activeFile.id,
+            name: activeFile.name,
+            receivedBytes: activeFile.receivedBytes,
+            totalBytes: activeFile.size,
+            percent,
+            speedMBps: speedMBps.toFixed(1),
+            eta
+          });
+        }
+      }
+
+      if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
+        await finishActiveFile();
+      }
+    }
+  }
 
   peer.ondatachannel = (event) => {
     const channel = event.channel;
@@ -103,7 +180,6 @@ export function listenForDataChannel(peer, callbacks = {}) {
               writePromises: []
             };
 
-            // Initialize Direct-to-Disk OPFS streaming for zero RAM consumption & zero 100% pause
             try {
               if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.getDirectory) {
                 const root = await navigator.storage.getDirectory();
@@ -119,8 +195,27 @@ export function listenForDataChannel(peer, callbacks = {}) {
             lastTime = Date.now();
             lastBytes = 0;
             if (callbacks.onFileStart) callbacks.onFileStart(activeFile);
+
+            // Handle zero-byte files cleanly
+            if (activeFile.totalChunks === 0) {
+              await finishActiveFile();
+              return;
+            }
+
+            // Flush any chunks that arrived slightly ahead of FILE_START
+            if (pendingChunks.length > 0) {
+              const buffered = pendingChunks;
+              pendingChunks = [];
+              for (const buf of buffered) {
+                await processChunkBuffer(buf);
+              }
+            }
           } else if (msg.type === "FILE_END" && activeFile) {
-            await finishActiveFile();
+            if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
+              await finishActiveFile();
+            } else {
+              activeFile.endSignaled = true;
+            }
           }
         } catch (e) {
           console.error("Error parsing control message:", e);
@@ -129,63 +224,12 @@ export function listenForDataChannel(peer, callbacks = {}) {
       }
 
       // 2. Handle Binary Data Chunks with 4-byte chunk index prefix
-      if (event.data instanceof ArrayBuffer && activeFile) {
-        if (event.data.byteLength < 4) return;
-
-        const view = new DataView(event.data);
-        const chunkIndex = view.getUint32(0, false);
-        const payload = event.data.slice(4);
-
-        if (!activeFile.chunks[chunkIndex]) {
-          activeFile.receivedChunksCount++;
-          activeFile.receivedBytes += payload.byteLength;
-
-          // Stream directly to physical disk if OPFS writable is available
-          if (activeFile.opfsWritable) {
-            activeFile.chunks[chunkIndex] = true;
-            const pos = chunkIndex * activeFile.chunkSize;
-            activeFile.writePromises.push(
-              activeFile.opfsWritable.write({ type: "write", position: pos, data: payload }).catch(() => {})
-            );
-          } else {
-            // RAM fallback for older browsers
-            activeFile.chunks[chunkIndex] = payload;
-          }
-
-          const now = Date.now();
-          const deltaSec = (now - lastTime) / 1000;
-          let speedMBps = 0;
-          if (deltaSec >= 0.5) {
-            speedMBps = ((activeFile.receivedBytes - lastBytes) / (1024 * 1024)) / deltaSec;
-            lastTime = now;
-            lastBytes = activeFile.receivedBytes;
-          }
-
-          const percent = Math.min(100, Math.round((activeFile.receivedBytes / activeFile.size) * 100));
-          const remainingBytes = Math.max(0, activeFile.size - activeFile.receivedBytes);
-          const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
-
-          // Throttle UI progress updates to ~6 times/sec to keep receiver CPU 100% free
-          if (!activeFile.lastProgressUpdate || (now - activeFile.lastProgressUpdate) >= 150 || activeFile.receivedChunksCount >= activeFile.totalChunks) {
-            activeFile.lastProgressUpdate = now;
-            if (callbacks.onProgress) {
-              callbacks.onProgress({
-                id: activeFile.id,
-                name: activeFile.name,
-                receivedBytes: activeFile.receivedBytes,
-                totalBytes: activeFile.size,
-                percent,
-                speedMBps: speedMBps.toFixed(1),
-                eta
-              });
-            }
-          }
-
-          // Auto-finish if all chunks have arrived
-          if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
-            await finishActiveFile();
-          }
+      if (event.data instanceof ArrayBuffer) {
+        if (!activeFile) {
+          pendingChunks.push(event.data);
+          return;
         }
+        await processChunkBuffer(event.data);
       }
     };
   };
@@ -208,7 +252,10 @@ export function listenForDataChannel(peer, callbacks = {}) {
     }
 
     if (!blob) {
-      blob = new Blob(activeFile.chunks.filter((c) => c instanceof ArrayBuffer), { type: activeFile.mimeType });
+      blob = new Blob(
+        activeFile.chunks.filter((c) => c instanceof ArrayBuffer),
+        { type: activeFile.mimeType }
+      );
     }
 
     const fileResult = {
@@ -227,7 +274,7 @@ export function listenForDataChannel(peer, callbacks = {}) {
 export async function createOffer(peer) {
   const offer = await peer.createOffer();
   await peer.setLocalDescription(offer);
-  await waitForIceGathering(peer, 600);
+  await waitForIceGathering(peer, 800);
   return peer.localDescription;
 }
 
@@ -236,7 +283,7 @@ export async function createAnswer(peer, offerSdp) {
   await peer.setRemoteDescription(offerSdp);
   const answer = await peer.createAnswer();
   await peer.setLocalDescription(answer);
-  await waitForIceGathering(peer, 600);
+  await waitForIceGathering(peer, 800);
   return peer.localDescription;
 }
 
@@ -245,7 +292,7 @@ export async function acceptAnswer(peer, answerSdp) {
   await peer.setRemoteDescription(answerSdp);
 }
 
-function waitForIceGathering(peer, timeoutMs = 600) {
+function waitForIceGathering(peer, timeoutMs = 800) {
   return new Promise((resolve) => {
     if (peer.iceGatheringState === "complete") {
       return resolve();
@@ -295,19 +342,29 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   };
   controlChannel.send(JSON.stringify(meta));
 
+  // Yield briefly so FILE_START arrives ahead of parallel chunks
+  await new Promise((r) => setTimeout(r, 15));
+
   let sentBytes = 0;
   let lastTime = Date.now();
   let lastBytes = 0;
 
-  // Helper: Find channel with least buffer backlog
+  // Helper: Find open channel with least buffer backlog
   const getOptimalChannel = async () => {
     while (true) {
       if (isCancelled()) throw new Error("Transfer cancelled by user");
 
-      let best = channelList[0];
-      for (let i = 1; i < channelList.length; i++) {
-        if (channelList[i].bufferedAmount < best.bufferedAmount) {
-          best = channelList[i];
+      const openChannels = (Array.isArray(channels) ? channels : [channels]).filter(
+        (c) => c && c.readyState === "open"
+      );
+      if (openChannels.length === 0) {
+        throw new Error("DataChannel closed during transfer");
+      }
+
+      let best = openChannels[0];
+      for (let i = 1; i < openChannels.length; i++) {
+        if (openChannels[i].bufferedAmount < best.bufferedAmount) {
+          best = openChannels[i];
         }
       }
 
@@ -315,17 +372,17 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
         return best;
       }
 
-      // If all channels are busy, wait for any channel to drain
       await new Promise((resolve) => {
         let resolved = false;
         const handler = () => {
           if (!resolved) {
             resolved = true;
-            channelList.forEach((c) => c.removeEventListener("bufferedamountlow", handler));
+            openChannels.forEach((c) => c.removeEventListener("bufferedamountlow", handler));
             resolve();
           }
         };
-        channelList.forEach((c) => c.addEventListener("bufferedamountlow", handler));
+        openChannels.forEach((c) => c.addEventListener("bufferedamountlow", handler));
+        setTimeout(handler, 100);
       });
     }
   };
@@ -340,11 +397,11 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
       lastBytes = bytes;
     }
 
-    const percent = Math.min(100, Math.round((bytes / file.size) * 100));
+    const percent = file.size === 0 ? 100 : Math.min(100, Math.round((bytes / file.size) * 100));
     const remainingBytes = Math.max(0, file.size - bytes);
     const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
 
-    if (!file.lastProgressUpdate || (now - file.lastProgressUpdate) >= 150 || bytes >= file.size) {
+    if (!file.lastProgressUpdate || now - file.lastProgressUpdate >= 150 || bytes >= file.size) {
       file.lastProgressUpdate = now;
       if (onProgress) {
         onProgress({
@@ -401,7 +458,6 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
       reader.releaseLock();
     }
   } else {
-    // Fallback: 128 KB slice reader
     let offset = 0;
     let chunkIndex = 0;
     while (offset < file.size) {
