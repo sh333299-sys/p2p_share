@@ -30,6 +30,35 @@ export function createPeerConnection(onStateChange) {
   return peer;
 }
 
+// Checks whether an SDP contains a real private IPv4 host candidate (not hidden behind .local mDNS)
+export function hasRealLocalIp(sdpObj) {
+  if (!sdpObj || !sdpObj.sdp) return false;
+  const lines = sdpObj.sdp.split("\n");
+  for (const line of lines) {
+    if (line.includes("a=candidate:") && line.includes(" typ host")) {
+      if (/\b(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b/.test(line)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Briefly requests camera permission so the browser/WebView exposes real 192.168.x.x local IPs instead of .local mDNS
+export async function unlockLocalIpPermission() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return false;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    stream.getTracks().forEach((track) => track.stop());
+    return true;
+  } catch (err) {
+    console.warn("Permission not granted for local IP unlock:", err);
+    return false;
+  }
+}
+
 // SENDER: Creates 4 parallel DataChannels for high-speed multi-lane striping
 export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
   const channels = [];

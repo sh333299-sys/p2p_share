@@ -12,7 +12,9 @@ import {
   createOffer,
   createAnswer,
   acceptAnswer,
-  sendFile
+  sendFile,
+  hasRealLocalIp,
+  unlockLocalIpPermission
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
 
@@ -39,6 +41,7 @@ export default function App() {
   const [offerCode, setOfferCode] = useState(null);
   const [answerCode, setAnswerCode] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [linkFailed, setLinkFailed] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [useScanner, setUseScanner] = useState(false);
 
@@ -194,6 +197,7 @@ export default function App() {
     setOfferCode(null);
     setAnswerCode(null);
     setIsConnected(false);
+    setLinkFailed(false);
     setStatusMessage("");
     setUseScanner(false);
     setCurrentTransfer(null);
@@ -203,13 +207,48 @@ export default function App() {
 
   const handlePeerStateChange = (state) => {
     if (state === "checking" || state === "connecting") {
+      setLinkFailed(false);
       setStatusMessage("Establishing direct Wi-Fi link...");
+    } else if (state === "connected" || state === "completed") {
+      setLinkFailed(false);
     } else if (state === "failed") {
+      setLinkFailed(true);
+      const localIpOk = peerRef.current && hasRealLocalIp(peerRef.current.localDescription);
       setStatusMessage(
-        "Direct Wi-Fi link failed. On Windows, set the Hotspot Wi-Fi to 'Private network' (or disable mDNS in chrome://flags/#enable-webrtc-hide-local-ips-with-mdns)."
+        localIpOk
+          ? "Direct Wi-Fi link failed. Ensure both devices are on the same Wi-Fi/Hotspot (no AP isolation) and Windows Firewall allows this browser."
+          : "Browser privacy hid this device's local Wi-Fi IP (.local mDNS). Tap 'Unlock Local Wi-Fi & Retry' below."
       );
     } else if (state === "disconnected" && isConnectedRef.current) {
       setStatusMessage("Peer disconnected.");
+    }
+  };
+
+  const handleUnlockAndRetry = async () => {
+    setStatusMessage("Requesting permission to unlock local Wi-Fi IP...");
+    const granted = await unlockLocalIpPermission();
+    clearPolling();
+    closeChannels();
+    if (peerRef.current) {
+      try {
+        peerRef.current.close();
+      } catch (e) {}
+      peerRef.current = null;
+    }
+    setLinkFailed(false);
+
+    if (!granted) {
+      setStatusMessage(
+        "Permission denied. Please allow Camera access in browser/app settings, or set Windows Wi-Fi to Private."
+      );
+      return;
+    }
+
+    if (role === "send") {
+      proceedToGenerateOffer();
+    } else if (role === "receive") {
+      setStep("enter_code");
+      setStatusMessage("Local Wi-Fi IP unlocked! Enter the sender's new 4-digit code to connect.");
     }
   };
 
@@ -680,9 +719,20 @@ export default function App() {
 
         {/* Status notice */}
         {statusMessage && role && (
-          <div className="status-banner">
-            <span className="status-indicator"></span>
-            <span>{statusMessage}</span>
+          <div className="status-banner" style={{ flexWrap: "wrap", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1 }}>
+              <span className="status-indicator"></span>
+              <span>{statusMessage}</span>
+            </div>
+            {linkFailed && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleUnlockAndRetry}
+              >
+                🔓 Unlock Local Wi-Fi & Retry
+              </button>
+            )}
           </div>
         )}
 
