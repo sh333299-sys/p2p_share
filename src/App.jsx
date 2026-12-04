@@ -17,6 +17,11 @@ import {
   unlockLocalIpPermission
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
+import {
+  isLocalRelayAvailable,
+  sendFileViaRelay,
+  startRelayReceiver
+} from "./utils/localRelay";
 
 const CURRENT_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
 const CURRENT_BUILD = typeof __BUILD_NUMBER__ !== "undefined" ? __BUILD_NUMBER__ : 0;
@@ -62,6 +67,11 @@ export default function App() {
   const cancelTransferRef = useRef(false);
   const wakeLockRef = useRef(null);
   const isConnectedRef = useRef(false);
+  const activeRoomCodeRef = useRef(null);
+  const roleRef = useRef(null);
+  const filesRef = useRef([]);
+  const relayActiveRef = useRef(false);
+  const stopRelayRef = useRef(null);
 
   const requestWakeLock = async () => {
     try {
@@ -94,6 +104,10 @@ export default function App() {
     if (linkWatchdogRef.current) {
       clearTimeout(linkWatchdogRef.current);
       linkWatchdogRef.current = null;
+    }
+    if (stopRelayRef.current) {
+      stopRelayRef.current();
+      stopRelayRef.current = null;
     }
   };
 
@@ -187,6 +201,10 @@ export default function App() {
     peerRef.current = null;
     cancelTransferRef.current = false;
     isConnectedRef.current = false;
+    activeRoomCodeRef.current = null;
+    roleRef.current = null;
+    filesRef.current = [];
+    relayActiveRef.current = false;
 
     setRole(null);
     setStep(null);
@@ -205,13 +223,93 @@ export default function App() {
     setIsFinished(false);
   };
 
-  const handlePeerStateChange = (state) => {
+  const tryLocalRelayFallback = async () => {
+    const code = activeRoomCodeRef.current;
+    if (!code || relayActiveRef.current || isConnectedRef.current) return false;
+
+    const available = await isLocalRelayAvailable(code);
+    if (!available) return false;
+
+    relayActiveRef.current = true;
+    isConnectedRef.current = true;
+    setLinkFailed(false);
+    setIsConnected(true);
+    clearPolling();
+    closeChannels();
+    requestWakeLock();
+
+    if (roleRef.current === "send") {
+      setStep("transferring");
+      setStatusMessage("Direct UDP blocked — switched to Local Wi-Fi TCP! Sending files...");
+      cancelTransferRef.current = false;
+      const sendList = filesRef.current;
+
+      for (let i = 0; i < sendList.length; i++) {
+        if (cancelTransferRef.current) break;
+        const file = sendList[i];
+        try {
+          await sendFileViaRelay(
+            code,
+            file,
+            (progress) => setCurrentTransfer(progress),
+            () => cancelTransferRef.current
+          );
+          setCompletedFiles((prev) => [
+            ...prev,
+            { name: file.name, size: file.size, id: `${Date.now()}-${i}` }
+          ]);
+        } catch (err) {
+          console.error("Relay send error:", err);
+          setStatusMessage("Transfer interrupted.");
+          break;
+        }
+      }
+      setIsFinished(true);
+      setStatusMessage("All files sent successfully!");
+    } else if (roleRef.current === "receive") {
+      setStep("transferring");
+      setStatusMessage("Direct UDP blocked — switched to Local Wi-Fi TCP! Receiving files...");
+      stopRelayRef.current = startRelayReceiver(
+        code,
+        {
+          onFileStart: (fileMeta) => {
+            setCurrentTransfer({
+              name: fileMeta.name,
+              totalBytes: fileMeta.size,
+              percent: 0,
+              speedMBps: "0.0",
+              eta: 0
+            });
+          },
+          onProgress: (progress) => setCurrentTransfer(progress),
+          onFileComplete: (completed) => {
+            setCompletedFiles((prev) => [...prev, completed]);
+            setCurrentTransfer(null);
+            const a = document.createElement("a");
+            a.href = completed.url;
+            a.download = completed.name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          }
+        },
+        () => cancelTransferRef.current
+      );
+    }
+    return true;
+  };
+
+  const handlePeerStateChange = async (state) => {
+    if (relayActiveRef.current) return;
     if (state === "checking" || state === "connecting") {
       setLinkFailed(false);
       setStatusMessage("Establishing direct Wi-Fi link...");
     } else if (state === "connected" || state === "completed") {
       setLinkFailed(false);
     } else if (state === "failed") {
+      const switched = await tryLocalRelayFallback();
+      if (switched) return;
+
       const localIpOk = peerRef.current && hasRealLocalIp(peerRef.current.localDescription);
       setLinkFailed(!localIpOk);
       setStatusMessage(
@@ -254,12 +352,15 @@ export default function App() {
 
   // ==================== SENDER FLOW ====================
   const startSenderFlow = () => {
+    roleRef.current = "send";
     setRole("send");
     setStep("pick_files");
   };
 
   const proceedToGenerateOffer = async () => {
     if (files.length === 0) return;
+    filesRef.current = files;
+    roleRef.current = "send";
     setStep("show_code");
     setStatusMessage("Generating 4-digit code...");
 
@@ -294,6 +395,7 @@ export default function App() {
 
       // Generate 4-digit code immediately so UI is instant
       const code = Math.floor(1000 + Math.random() * 9000).toString();
+      activeRoomCodeRef.current = code;
       setRoomCode(code);
       setStatusMessage(`Pairing Code: ${code} — Waiting for receiver...`);
 
@@ -448,6 +550,7 @@ export default function App() {
 
   // ==================== RECEIVER FLOW ====================
   const startReceiverFlow = () => {
+    roleRef.current = "receive";
     setRole("receive");
     setStep("enter_code");
     setStatusMessage("Enter the 4-digit code shown on the sender's screen");
@@ -458,6 +561,8 @@ export default function App() {
     const code = inputCode.trim();
     if (code.length !== 4 || isJoining) return;
 
+    activeRoomCodeRef.current = code;
+    roleRef.current = "receive";
     setIsJoining(true);
     try {
       setStatusMessage(`Looking up room ${code}...`);
