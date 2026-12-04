@@ -206,7 +206,7 @@ export default function App() {
       setStatusMessage("Establishing direct Wi-Fi link...");
     } else if (state === "failed") {
       setStatusMessage(
-        "Direct Wi-Fi link failed. Ensure both devices are on the same Hotspot/Wi-Fi (no AP isolation) or scan QR."
+        "Direct Wi-Fi link failed. On Windows, set the Hotspot Wi-Fi to 'Private network' (or disable mDNS in chrome://flags/#enable-webrtc-hide-local-ips-with-mdns)."
       );
     } else if (state === "disconnected" && isConnectedRef.current) {
       setStatusMessage("Peer disconnected.");

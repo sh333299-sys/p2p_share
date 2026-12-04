@@ -7,8 +7,10 @@ const NUM_CHANNELS = 4; // 4 Parallel DataChannels for multi-core network stripi
 
 const rtcConfig = {
   iceServers: [
-    { urls: "stun:stun.l.google.com:19302" }
-  ]
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" }
+  ],
+  iceCandidatePoolSize: 2
 };
 
 export function createPeerConnection(onStateChange) {
@@ -274,7 +276,7 @@ export function listenForDataChannel(peer, callbacks = {}) {
 export async function createOffer(peer) {
   const offer = await peer.createOffer();
   await peer.setLocalDescription(offer);
-  await waitForIceGathering(peer, 800);
+  await waitForIceGathering(peer, 1800);
   return peer.localDescription;
 }
 
@@ -283,7 +285,7 @@ export async function createAnswer(peer, offerSdp) {
   await peer.setRemoteDescription(offerSdp);
   const answer = await peer.createAnswer();
   await peer.setLocalDescription(answer);
-  await waitForIceGathering(peer, 800);
+  await waitForIceGathering(peer, 1800);
   return peer.localDescription;
 }
 
