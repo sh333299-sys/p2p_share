@@ -99,12 +99,12 @@ export function listenForDataChannel(peer, callbacks = {}) {
 
       const now = Date.now();
       const deltaSec = (now - lastTime) / 1000;
-      let speedMBps = 0;
-      if (deltaSec >= 0.5) {
-        speedMBps = ((activeFile.receivedBytes - lastBytes) / (1024 * 1024)) / deltaSec;
+      if (deltaSec >= 0.4) {
+        activeFile.lastSpeedMBps = ((activeFile.receivedBytes - lastBytes) / (1024 * 1024)) / deltaSec;
         lastTime = now;
         lastBytes = activeFile.receivedBytes;
       }
+      const speedMBps = activeFile.lastSpeedMBps || 0;
 
       const percent = Math.min(100, Math.round((activeFile.receivedBytes / activeFile.size) * 100));
       const remainingBytes = Math.max(0, activeFile.size - activeFile.receivedBytes);
@@ -348,6 +348,7 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   let sentBytes = 0;
   let lastTime = Date.now();
   let lastBytes = 0;
+  let lastSpeedMBps = 0;
 
   // Helper: Find open channel with least buffer backlog
   const getOptimalChannel = async () => {
@@ -390,12 +391,12 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   const updateProgress = (bytes) => {
     const now = Date.now();
     const deltaSec = (now - lastTime) / 1000;
-    let speedMBps = 0;
-    if (deltaSec >= 0.5) {
-      speedMBps = ((bytes - lastBytes) / (1024 * 1024)) / deltaSec;
+    if (deltaSec >= 0.4) {
+      lastSpeedMBps = ((bytes - lastBytes) / (1024 * 1024)) / deltaSec;
       lastTime = now;
       lastBytes = bytes;
     }
+    const speedMBps = lastSpeedMBps;
 
     const percent = file.size === 0 ? 100 : Math.min(100, Math.round((bytes / file.size) * 100));
     const remainingBytes = Math.max(0, file.size - bytes);

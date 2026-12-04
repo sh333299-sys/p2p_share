@@ -18,7 +18,14 @@ import { compressData, decompressData } from "./utils/compression";
 
 const CURRENT_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
 const CURRENT_BUILD = typeof __BUILD_NUMBER__ !== "undefined" ? __BUILD_NUMBER__ : 0;
+const IS_NATIVE_APP =
+  typeof window !== "undefined" &&
+  Boolean(
+    (window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform()) ||
+      CURRENT_BUILD > 0
+  );
 const REPO_RELEASES_API = "https://api.github.com/repos/sh333299-sys/p2p_share/releases/latest";
+const REPO_RELEASES_PAGE = "https://github.com/sh333299-sys/p2p_share/releases/latest";
 
 export default function App() {
   const [role, setRole] = useState(null); // 'send' | 'receive' | null
@@ -104,8 +111,12 @@ export default function App() {
     }
   };
 
-  // Silent background check for app updates when internet is available
+  // Silent background check for APK updates (only inside the Android app)
   const checkForUpdates = async (manual = false) => {
+    if (!IS_NATIVE_APP) {
+      if (manual) setUpdateNote("Web version automatically stays up to date.");
+      return;
+    }
     if (manual) {
       setCheckingUpdate(true);
       setUpdateNote("");
@@ -637,16 +648,32 @@ export default function App() {
             </div>
 
             <div className="app-footer">
-              <span className="text-muted">Version v{CURRENT_VERSION}</span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => checkForUpdates(true)}
-                disabled={checkingUpdate}
-              >
-                {checkingUpdate ? "Checking..." : "🔄 Check for Update"}
-              </button>
-              {updateNote && <p className="update-note">{updateNote}</p>}
+              {IS_NATIVE_APP ? (
+                <>
+                  <span className="text-muted">App Version v{CURRENT_VERSION}</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => checkForUpdates(true)}
+                    disabled={checkingUpdate}
+                  >
+                    {checkingUpdate ? "Checking..." : "🔄 Check for Update"}
+                  </button>
+                  {updateNote && <p className="update-note">{updateNote}</p>}
+                </>
+              ) : (
+                <>
+                  <span className="text-muted">Web App • Always Up to Date</span>
+                  <a
+                    href={REPO_RELEASES_PAGE}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-ghost btn-sm"
+                  >
+                    📱 Download Android APK
+                  </a>
+                </>
+              )}
             </div>
           </div>
         )}
