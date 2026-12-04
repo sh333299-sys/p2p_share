@@ -212,11 +212,11 @@ export default function App() {
     } else if (state === "connected" || state === "completed") {
       setLinkFailed(false);
     } else if (state === "failed") {
-      setLinkFailed(true);
       const localIpOk = peerRef.current && hasRealLocalIp(peerRef.current.localDescription);
+      setLinkFailed(!localIpOk);
       setStatusMessage(
         localIpOk
-          ? "Direct Wi-Fi link failed. Ensure both devices are on the same Wi-Fi/Hotspot (no AP isolation) and Windows Firewall allows this browser."
+          ? "Direct Wi-Fi link failed. Your local IP is visible, so a firewall or router AP isolation is blocking WebRTC UDP."
           : "Browser privacy hid this device's local Wi-Fi IP (.local mDNS). Tap 'Unlock Local Wi-Fi & Retry' below."
       );
     } else if (state === "disconnected" && isConnectedRef.current) {
@@ -409,7 +409,7 @@ export default function App() {
       await acceptAnswer(peerRef.current, answer);
     } catch (err) {
       console.error("Failed to process receiver answer:", err);
-      alert("Invalid QR Code. Please scan the receiver's code again.");
+      setStatusMessage("Invalid QR Code. Please scan the receiver's code again.");
     }
   };
 
@@ -539,10 +539,7 @@ export default function App() {
     } catch (err) {
       console.error("Join room failed:", err);
       setStatusMessage(
-        "Could not connect with 4-digit code. Check code, or use QR Code below when completely offline."
-      );
-      alert(
-        "Could not find room or send reply. Check the 4-digit code, or tap 'Or scan QR code' below if both devices have no internet."
+        "Could not connect with 4-digit code. Check the code, or scan QR Code below when offline."
       );
     } finally {
       setIsJoining(false);
@@ -612,7 +609,7 @@ export default function App() {
       setStatusMessage("Show this QR code to the sender to finish pairing");
     } catch (err) {
       console.error("Failed to process sender offer:", err);
-      alert("Invalid QR Code.");
+      setStatusMessage("Invalid QR Code. Please scan the sender's code again.");
     }
   };
 
