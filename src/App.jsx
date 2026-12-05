@@ -14,7 +14,9 @@ import {
   acceptAnswer,
   sendFile,
   hasRealLocalIp,
-  unlockLocalIpPermission
+  unlockLocalIpPermission,
+  TURN_AVAILABLE,
+  getConnectionRoute
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
 import {
@@ -47,6 +49,7 @@ export default function App() {
   const [answerCode, setAnswerCode] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
   const [linkFailed, setLinkFailed] = useState(false);
+  const [linkRoute, setLinkRoute] = useState(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [useScanner, setUseScanner] = useState(false);
 
@@ -216,6 +219,7 @@ export default function App() {
     setAnswerCode(null);
     setIsConnected(false);
     setLinkFailed(false);
+    setLinkRoute(null);
     setStatusMessage("");
     setUseScanner(false);
     setCurrentTransfer(null);
@@ -224,6 +228,11 @@ export default function App() {
   };
 
   const tryLocalRelayFallback = async () => {
+    // The local TCP relay is served by the dev/preview server only; inside the
+    // installed app or a static deploy there is no such endpoint, so skip it
+    // instead of showing a fallback that can never work.
+    if (IS_NATIVE_APP) return false;
+
     const code = activeRoomCodeRef.current;
     if (!code || relayActiveRef.current || isConnectedRef.current) return false;
 
@@ -299,13 +308,20 @@ export default function App() {
     return true;
   };
 
+  const describeRoute = async () => {
+    const route = await getConnectionRoute(peerRef.current);
+    if (!route) return;
+    setLinkRoute(route.relayed ? "relay" : "direct");
+  };
+
   const handlePeerStateChange = async (state) => {
     if (relayActiveRef.current) return;
     if (state === "checking" || state === "connecting") {
       setLinkFailed(false);
-      setStatusMessage("Establishing direct Wi-Fi link...");
+      setStatusMessage("Connecting to the other device…");
     } else if (state === "connected" || state === "completed") {
       setLinkFailed(false);
+      describeRoute();
     } else if (state === "failed") {
       const switched = await tryLocalRelayFallback();
       if (switched) return;
@@ -314,8 +330,10 @@ export default function App() {
       setLinkFailed(!localIpOk);
       setStatusMessage(
         localIpOk
-          ? "Direct Wi-Fi link failed. Your local IP is visible, so a firewall or router AP isolation is blocking WebRTC UDP."
-          : "Browser privacy hid this device's local Wi-Fi IP (.local mDNS). Tap 'Unlock Local Wi-Fi & Retry' below."
+          ? TURN_AVAILABLE
+            ? "Couldn't reach the other device. Connect both devices to the same Wi-Fi, or make sure both are online so the relay can connect them."
+            : "Couldn't reach the other device. Connect both devices to the same Wi-Fi network and try again."
+          : "This browser is hiding its Wi-Fi address. Tap 'Unlock Local Wi-Fi' below, then try again."
       );
     } else if (state === "disconnected" && isConnectedRef.current) {
       setStatusMessage("Peer disconnected.");
@@ -375,6 +393,7 @@ export default function App() {
           setIsConnected(true);
           setStatusMessage("Connected! Sending files...");
           requestWakeLock();
+          describeRoute();
           startSendingFiles(openChannels);
         },
         onClose: () => {
@@ -664,6 +683,7 @@ export default function App() {
         setStep("transferring");
         setStatusMessage("Connected! Receiving files...");
         requestWakeLock();
+        describeRoute();
       },
       onClose: () => {
         isConnectedRef.current = false;
@@ -825,6 +845,11 @@ export default function App() {
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1 }}>
               <span className="status-indicator"></span>
               <span>{statusMessage}</span>
+              {linkRoute && (
+                <span className={`link-pill ${linkRoute}`}>
+                  {linkRoute === "relay" ? "Relayed" : "Direct"}
+                </span>
+              )}
             </div>
             {linkFailed && (
               <button

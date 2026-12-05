@@ -110,6 +110,30 @@ body {
   100% { transform: scale(0.95); opacity: 0.8; }
 }
 
+/* Connection path badge (Direct Wi-Fi vs relay) */
+.link-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  line-height: 1.6;
+}
+
+.link-pill.direct {
+  background-color: rgba(34, 197, 94, 0.18);
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  color: #86efac;
+}
+
+.link-pill.relay {
+  background-color: rgba(250, 204, 21, 0.16);
+  border: 1px solid rgba(250, 204, 21, 0.45);
+  color: #fde047;
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;

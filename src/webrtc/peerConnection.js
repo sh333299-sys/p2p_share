@@ -5,11 +5,37 @@ const CHUNK_SIZE = 128 * 1024; // 128 KB per chunk
 const BUFFER_THRESHOLD = 4 * 1024 * 1024; // 4 MB backpressure threshold per channel
 const NUM_CHANNELS = 4; // 4 Parallel DataChannels for multi-core network striping
 
+// --- ICE configuration -------------------------------------------------------
+// STUN lets peers discover their public address. TURN is the only way to connect
+// when a firewall / CGNAT blocks direct UDP: the relay is tried automatically,
+// in the same ICE round, so the user never has to do anything.
+// Configure once per deployment with VITE_TURN_URLS / VITE_TURN_USERNAME /
+// VITE_TURN_CREDENTIAL (comma-separated URLs allowed).
+const TURN_URLS = String(import.meta.env.VITE_TURN_URLS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const TURN_USERNAME = String(import.meta.env.VITE_TURN_USERNAME || "");
+const TURN_CREDENTIAL = String(import.meta.env.VITE_TURN_CREDENTIAL || "");
+
+export const TURN_AVAILABLE = TURN_URLS.length > 0 && Boolean(TURN_USERNAME) && Boolean(TURN_CREDENTIAL);
+
+function buildIceServers() {
+  const servers = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }
+  ];
+  if (TURN_AVAILABLE) {
+    servers.push({
+      urls: TURN_URLS,
+      username: TURN_USERNAME,
+      credential: TURN_CREDENTIAL
+    });
+  }
+  return servers;
+}
+
 const rtcConfig = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" }
-  ],
+  iceServers: buildIceServers(),
   iceCandidatePoolSize: 2
 };
 
@@ -505,4 +531,41 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
 
   // 3. Send finish control packet
   controlChannel.send(JSON.stringify({ type: "FILE_END", id: fileId }));
+}
+
+// Reports whether the live connection is direct (same Wi-Fi) or relayed,
+// so the UI can tell the user what is happening without any jargon.
+export async function getConnectionRoute(peer) {
+  if (!peer || typeof peer.getStats !== "function") return null;
+  try {
+    const stats = await peer.getStats();
+    let pair = null;
+
+    stats.forEach((report) => {
+      if (report.type === "transport" && report.selectedCandidatePairId) {
+        pair = stats.get(report.selectedCandidatePairId) || pair;
+      }
+    });
+    if (!pair) {
+      stats.forEach((report) => {
+        if (
+          report.type === "candidate-pair" &&
+          report.state === "succeeded" &&
+          (report.nominated || report.selected)
+        ) {
+          pair = report;
+        }
+      });
+    }
+    if (!pair) return null;
+
+    const local = pair.localCandidateId ? stats.get(pair.localCandidateId) : null;
+    const remote = pair.remoteCandidateId ? stats.get(pair.remoteCandidateId) : null;
+    const candidateType = (local && local.candidateType) || (remote && remote.candidateType) || "unknown";
+    const protocol = String((local && local.protocol) || (remote && remote.protocol) || "udp").toLowerCase();
+
+    return { candidateType, protocol, relayed: candidateType === "relay" };
+  } catch (e) {
+    return null;
+  }
 }

@@ -35,6 +35,9 @@ jobs:
       - name: Build Web Application
         env:
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          VITE_TURN_URLS: ${{ secrets.TURN_URLS }}
+          VITE_TURN_USERNAME: ${{ secrets.TURN_USERNAME }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.TURN_CREDENTIAL }}
         run: npm run build
 
       - name: Initialize Android Platform
