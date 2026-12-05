@@ -343,13 +343,23 @@ export default function App() {
         ? [peerRef.current]
         : [];
 
-    // Report the first stripe that actually has a selected candidate pair.
-    let info = null;
-    for (const peer of peers) {
-      info = await getConnectionDetails(peer);
-      if (info) break;
-    }
-    if (!info) return;
+    // Inspect every stripe, not just the first one. Different connections can
+    // settle on different paths, so sampling one made the badge disagree
+    // between devices (laptop "Direct", phone "Via internet") for the same
+    // transfer.
+    const results = await Promise.all(peers.map((p) => getConnectionDetails(p)));
+    const details = results
+      .map((d, i) => (d ? { ...d, stripe: i + 1 } : null))
+      .filter(Boolean);
+    if (details.length === 0) return;
+
+    const directDetails = details.filter((d) => !d.viaInternet && !d.relayed);
+    const internetDetails = details.filter((d) => d.viaInternet && !d.relayed);
+    const relayDetails = details.filter((d) => d.relayed);
+
+    // Represent the badge with a local stripe when there is one, so a single
+    // NAT-hairpin stripe cannot label an otherwise-local transfer as internet.
+    const info = directDetails[0] || internetDetails[0] || relayDetails[0] || details[0];
 
     // How many stripes and lanes are really carrying data. If this shows
     // fewer than 3 connections, the extra SCTP windows are not in play yet.
@@ -360,10 +370,26 @@ export default function App() {
       channelRef.current && Array.isArray(channelRef.current) ? channelRef.current : []
     ).filter((c) => c && c.readyState === "open").length;
 
-    const enriched = { ...info, stripeCount: peers.length, connectedPeers, laneCount };
-    console.log("Connection path:", enriched);
+    const mixed = directDetails.length > 0 && internetDetails.length + relayDetails.length > 0;
+    let route = "direct";
+    if (relayDetails.length > 0 && directDetails.length === 0) route = "relay";
+    else if (internetDetails.length > 0 && directDetails.length === 0) route = "internet";
+    else if (mixed) route = "mixed";
+
+    const enriched = {
+      ...info,
+      stripeCount: peers.length,
+      connectedPeers,
+      laneCount,
+      directCount: directDetails.length,
+      internetCount: internetDetails.length,
+      relayCount: relayDetails.length,
+      mixed,
+      details
+    };
+    console.log("Connection paths:", enriched);
     setLinkInfo(enriched);
-    setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
+    setLinkRoute(route);
   };
 
   // ICE finishes at different times per stripe; refresh the badge soon after
@@ -1173,9 +1199,21 @@ export default function App() {
                   className={`link-pill ${linkRoute}`}
                   title={
                     linkInfo
-                      ? `${linkInfo.localType}/${linkInfo.remoteType} ${linkInfo.localAddress} ↔ ${linkInfo.remoteAddress} (${linkInfo.protocol})${
-                          linkInfo.rttMs != null ? `, ${linkInfo.rttMs} ms RTT` : ""
-                        }${linkInfo.laneCount != null ? `, ${linkInfo.laneCount} lanes open` : ""}`
+                      ? (linkInfo.details && linkInfo.details.length
+                          ? linkInfo.details
+                              .map(
+                                (d) =>
+                                  `#${d.stripe} ${d.localType}/${d.remoteType} ${d.localAddress} ↔ ${d.remoteAddress} (${d.protocol}) ${
+                                    d.relayed
+                                      ? "relayed"
+                                      : d.viaInternet
+                                      ? "internet"
+                                      : "direct"
+                                  }${d.rttMs != null ? `, ${d.rttMs} ms` : ""}`
+                              )
+                              .join("\n")
+                          : `${linkInfo.localType}/${linkInfo.remoteType} ${linkInfo.localAddress} ↔ ${linkInfo.remoteAddress} (${linkInfo.protocol})`) +
+                        (linkInfo.laneCount != null ? `\n${linkInfo.laneCount} lanes open` : "")
                       : undefined
                   }
                 >
@@ -1183,7 +1221,12 @@ export default function App() {
                     ? "Relayed"
                     : linkRoute === "internet"
                     ? "Via internet (slow)"
+                    : linkRoute === "mixed"
+                    ? "Mixed path"
                     : "Direct"}
+                  {linkInfo && linkInfo.mixed
+                    ? ` • ${linkInfo.directCount} local`
+                    : ""}
                   {linkInfo && linkInfo.rttMs != null ? ` • ${linkInfo.rttMs} ms` : ""}
                   {linkInfo && linkInfo.stripeCount > 1
                     ? ` • ${linkInfo.connectedPeers}/${linkInfo.stripeCount} links`

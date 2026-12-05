@@ -808,12 +808,30 @@ export async function getConnectionDetails(peer) {
     const localType = (local && local.candidateType) || "unknown";
     const remoteType = (remote && remote.candidateType) || "unknown";
     const protocol = String((local && local.protocol) || (remote && remote.protocol) || "udp").toLowerCase();
+    const localAddress = (local && (local.address || local.ip)) || "";
+    const remoteAddress = (remote && (remote.address || remote.ip)) || "";
     const relayed = localType === "relay" || remoteType === "relay";
-    // srflx/prflx means at least one side is being reached through a NAT/public
-    // address instead of the local interface.
-    const viaInternet =
-      ["srflx", "prflx", "relay"].includes(localType) ||
-      ["srflx", "prflx", "relay"].includes(remoteType);
+
+    // Classify by the addresses, not just the candidate type. A peer-reflexive
+    // (prflx) candidate is NOT automatically an internet path: the hotspot
+    // subnet probe in this file deliberately creates a prflx pair on the local
+    // /24, and Chromium reports host candidates as mDNS `*.local` names. The
+    // old type-only check flagged those local links (most often on the phone)
+    // as "Via internet (slow)" even though every byte stayed on the hotspot.
+    const localMdns = /\.local$/i.test(localAddress);
+    const remoteMdns = /\.local$/i.test(remoteAddress);
+    const localPrivate = isPrivateIpv4(localAddress);
+    const remotePrivate = isPrivateIpv4(remoteAddress);
+    const sameSubnet =
+      localPrivate && remotePrivate && subnetOf(localAddress) === subnetOf(remoteAddress);
+    const localV6 = /^(fe80:|f[cd][0-9a-f]{2}:)/i.test(localAddress);
+    const remoteV6 = /^(fe80:|f[cd][0-9a-f]{2}:)/i.test(remoteAddress);
+    const onLocalLink =
+      sameSubnet ||
+      (localV6 && remoteV6) ||
+      (localMdns && (remoteMdns || remotePrivate)) ||
+      (remoteMdns && localPrivate);
+    const viaInternet = relayed || !onLocalLink;
     const rtt =
       typeof pair.currentRoundTripTime === "number" ? Math.round(pair.currentRoundTripTime * 1000) : null;
 
@@ -822,8 +840,8 @@ export async function getConnectionDetails(peer) {
       viaInternet,
       localType,
       remoteType,
-      localAddress: (local && (local.address || local.ip)) || "",
-      remoteAddress: (remote && (remote.address || remote.ip)) || "",
+      localAddress,
+      remoteAddress,
       protocol,
       rttMs: rtt,
       bytesSent: transport ? transport.bytesSent : pair.bytesSent,
