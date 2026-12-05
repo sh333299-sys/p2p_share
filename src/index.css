@@ -128,7 +128,8 @@ body {
   color: #86efac;
 }
 
-.link-pill.relay {
+.link-pill.relay,
+.link-pill.internet {
   background-color: rgba(250, 204, 21, 0.16);
   border: 1px solid rgba(250, 204, 21, 0.45);
   color: #fde047;

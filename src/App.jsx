@@ -16,7 +16,7 @@ import {
   hasRealLocalIp,
   unlockLocalIpPermission,
   TURN_AVAILABLE,
-  getConnectionRoute
+  getConnectionDetails
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
 import { connectSignalBus, signalTopics, listen, publish, publishAll } from "./utils/signaling";
@@ -51,6 +51,7 @@ export default function App() {
   const [isConnected, setIsConnected] = useState(false);
   const [linkFailed, setLinkFailed] = useState(false);
   const [linkRoute, setLinkRoute] = useState(null);
+  const [linkInfo, setLinkInfo] = useState(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [useScanner, setUseScanner] = useState(false);
 
@@ -233,6 +234,7 @@ export default function App() {
     setIsConnected(false);
     setLinkFailed(false);
     setLinkRoute(null);
+    setLinkInfo(null);
     setStatusMessage("");
     setUseScanner(false);
     setCurrentTransfer(null);
@@ -322,9 +324,11 @@ export default function App() {
   };
 
   const describeRoute = async () => {
-    const route = await getConnectionRoute(peerRef.current);
-    if (!route) return;
-    setLinkRoute(route.relayed ? "relay" : "direct");
+    const info = await getConnectionDetails(peerRef.current);
+    if (!info) return;
+    console.log("Connection path:", info);
+    setLinkInfo(info);
+    setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
   };
 
   const handlePeerStateChange = async (state) => {
@@ -381,6 +385,7 @@ export default function App() {
     setIsJoining(false);
     setLinkFailed(false);
     setLinkRoute(null);
+    setLinkInfo(null);
 
     if (shouldUnlock) {
       setStatusMessage("Unlocking local Wi-Fi address…");
@@ -416,6 +421,7 @@ export default function App() {
     setStatusMessage("Generating 4-digit code...");
     setLinkFailed(false);
     setLinkRoute(null);
+    setLinkInfo(null);
 
     try {
       const peer = createPeerConnection(handlePeerStateChange);
@@ -429,6 +435,7 @@ export default function App() {
           setStatusMessage("Connected! Sending files...");
           requestWakeLock();
           describeRoute();
+          setTimeout(describeRoute, 2500);
           startSendingFiles(openChannels);
         },
         onClose: () => {
@@ -628,6 +635,7 @@ export default function App() {
     isConnectedRef.current = false;
     setIsConnected(false);
     setLinkRoute(null);
+    setLinkInfo(null);
     setLinkFailed(false);
 
     activeRoomCodeRef.current = code;
@@ -757,6 +765,7 @@ export default function App() {
         setStatusMessage("Connected! Receiving files...");
         requestWakeLock();
         describeRoute();
+        setTimeout(describeRoute, 2500);
       },
       onClose: () => {
         isConnectedRef.current = false;
@@ -919,8 +928,22 @@ export default function App() {
               <span className="status-indicator"></span>
               <span>{statusMessage}</span>
               {linkRoute && (
-                <span className={`link-pill ${linkRoute}`}>
-                  {linkRoute === "relay" ? "Relayed" : "Direct"}
+                <span
+                  className={`link-pill ${linkRoute}`}
+                  title={
+                    linkInfo
+                      ? `${linkInfo.localType}/${linkInfo.remoteType} ${linkInfo.localAddress} ↔ ${linkInfo.remoteAddress} (${linkInfo.protocol})${
+                          linkInfo.rttMs != null ? `, ${linkInfo.rttMs} ms RTT` : ""
+                        }`
+                      : undefined
+                  }
+                >
+                  {linkRoute === "relay"
+                    ? "Relayed"
+                    : linkRoute === "internet"
+                    ? "Via internet (slow)"
+                    : "Direct"}
+                  {linkInfo && linkInfo.rttMs != null ? ` • ${linkInfo.rttMs} ms` : ""}
                 </span>
               )}
             </div>

@@ -636,17 +636,25 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   await waitForDone();
 }
 
-// Reports whether the live connection is direct (same Wi-Fi) or relayed,
-// so the UI can tell the user what is happening without any jargon.
-export async function getConnectionRoute(peer) {
+// Reports the path the live connection actually took. This is more than a
+// cosmetic badge: when a phone is acting as a hotspot, its WebRTC stack can
+// answer on the carrier interface instead of the hotspot interface, so the
+// transfer silently runs laptop -> internet -> mobile network at ~45 Mbps
+// instead of over the local 5 GHz link. The candidate types and RTT let the UI
+// warn about that.
+export async function getConnectionDetails(peer) {
   if (!peer || typeof peer.getStats !== "function") return null;
   try {
     const stats = await peer.getStats();
     let pair = null;
+    let transport = null;
 
     stats.forEach((report) => {
-      if (report.type === "transport" && report.selectedCandidatePairId) {
-        pair = stats.get(report.selectedCandidatePairId) || pair;
+      if (report.type === "transport") {
+        transport = report;
+        if (report.selectedCandidatePairId) {
+          pair = stats.get(report.selectedCandidatePairId) || pair;
+        }
       }
     });
     if (!pair) {
@@ -664,10 +672,30 @@ export async function getConnectionRoute(peer) {
 
     const local = pair.localCandidateId ? stats.get(pair.localCandidateId) : null;
     const remote = pair.remoteCandidateId ? stats.get(pair.remoteCandidateId) : null;
-    const candidateType = (local && local.candidateType) || (remote && remote.candidateType) || "unknown";
+    const localType = (local && local.candidateType) || "unknown";
+    const remoteType = (remote && remote.candidateType) || "unknown";
     const protocol = String((local && local.protocol) || (remote && remote.protocol) || "udp").toLowerCase();
+    const relayed = localType === "relay" || remoteType === "relay";
+    // srflx/prflx means at least one side is being reached through a NAT/public
+    // address instead of the local interface.
+    const viaInternet =
+      ["srflx", "prflx", "relay"].includes(localType) ||
+      ["srflx", "prflx", "relay"].includes(remoteType);
+    const rtt =
+      typeof pair.currentRoundTripTime === "number" ? Math.round(pair.currentRoundTripTime * 1000) : null;
 
-    return { candidateType, protocol, relayed: candidateType === "relay" };
+    return {
+      relayed,
+      viaInternet,
+      localType,
+      remoteType,
+      localAddress: (local && (local.address || local.ip)) || "",
+      remoteAddress: (remote && (remote.address || remote.ip)) || "",
+      protocol,
+      rttMs: rtt,
+      bytesSent: transport ? transport.bytesSent : pair.bytesSent,
+      bytesReceived: transport ? transport.bytesReceived : pair.bytesReceived
+    };
   } catch (e) {
     return null;
   }
