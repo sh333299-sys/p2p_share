@@ -11,9 +11,17 @@ const CHUNK_SIZE = 240 * 1024;
 // starving the SCTP send buffer.
 const BUFFER_HIGH = 1024 * 1024;
 const BUFFER_LOW = 512 * 1024;
-const NUM_CHANNELS = 4; // 4 Parallel DataChannels for multi-core network striping
+const NUM_CHANNELS = 4; // default lanes for the single-connection (QR) path
 const PREFETCH_CHUNKS = 4; // disk reads kept in flight ahead of the network
 const MAX_PENDING_OPFS_WRITES = 24; // cap receiver disk-write backlog
+
+// Every RTCPeerConnection owns one SCTP association and therefore one
+// congestion window; all data channels inside a connection share it. Chromium
+// caps a single association at roughly 40-50 Mbps regardless of the link, which
+// is exactly the "5-6 MB/s on 5 GHz" ceiling. Opening several independent
+// connections gives each stripe its own window, multiplying the aggregate.
+export const PARALLEL_CONNECTIONS = 3;
+export const CHANNELS_PER_CONNECTION = 2;
 
 // --- ICE configuration -------------------------------------------------------
 // STUN lets peers discover their public address. TURN is the only way to connect
@@ -95,13 +103,13 @@ export async function unlockLocalIpPermission() {
   }
 }
 
-// SENDER: Creates 4 parallel DataChannels for high-speed multi-lane striping
-export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
+// SENDER: Creates parallel DataChannels for high-speed multi-lane striping
+export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}, numChannels = NUM_CHANNELS) {
   const channels = [];
   let openCount = 0;
   let hasTriggeredOpen = false;
 
-  for (let i = 0; i < NUM_CHANNELS; i++) {
+  for (let i = 0; i < numChannels; i++) {
     // Unordered + reliable: every chunk carries its index and is reassembled
     // by index, so ordering buys nothing. Dropping it removes SCTP
     // head-of-line blocking — the single biggest throughput killer on a lossy
@@ -116,7 +124,7 @@ export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
       ch.bufferedAmountLowThreshold = BUFFER_LOW;
       if (!hasTriggeredOpen) {
         hasTriggeredOpen = true;
-        console.log(`Parallel DataChannels opening (${openCount}/${NUM_CHANNELS})`);
+        console.log(`Parallel DataChannels opening (${openCount}/${numChannels})`);
         if (callbacks.onOpen) callbacks.onOpen(channels);
       }
     };
@@ -137,22 +145,30 @@ export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
   return channels;
 }
 
-// RECEIVER: Listens for incoming parallel data channels with Direct-to-Disk OPFS Streaming
-export function listenForDataChannel(peer, callbacks = {}) {
-  let activeFile = null;
-  let pendingChunks = []; // Buffer chunks if a parallel lane delivers before FILE_START
-  let lastTime = Date.now();
-  let lastBytes = 0;
-  let openCount = 0;
-  const receivedChannels = [];
+// RECEIVER: Shared file assembler for one or more peer connections.
+//
+// Several RTCPeerConnections are used on purpose: every PeerConnection has its
+// own SCTP association and congestion window, while all data channels inside a
+// single connection share one. All peers therefore feed the same assembler so
+// chunks striped across several connections still rebuild a single file.
+export function createReceiver(callbacks = {}) {
+  const state = {
+    activeFile: null,
+    pendingChunks: [], // chunks can arrive before FILE_START on an unordered lane
+    lastTime: Date.now(),
+    lastBytes: 0,
+    openCount: 0,
+    openFired: false,
+    channels: []
+  };
 
   async function processChunkBuffer(buffer) {
-    if (!activeFile || buffer.byteLength < 4) return;
-    const file = activeFile;
+    const file = state.activeFile;
+    if (!file || buffer.byteLength < 4) return;
 
     const view = new DataView(buffer);
     const chunkIndex = view.getUint32(0, false);
-    // Zero-copy view of the payload (no 240 KB slice per chunk).
+    // Zero-copy view of the payload (no per-chunk copy).
     const payload = new Uint8Array(buffer, 4);
 
     if (!file.chunks[chunkIndex]) {
@@ -160,8 +176,7 @@ export function listenForDataChannel(peer, callbacks = {}) {
       file.receivedBytes += payload.byteLength;
 
       // Stream directly to physical disk if OPFS writable is available.
-      // Cap the number of queued writes so a slow phone flash cannot balloon
-      // memory usage by holding thousands of chunk buffers at once.
+      // Cap queued writes so a slow phone flash cannot balloon memory usage.
       if (file.opfsWritable) {
         file.chunks[chunkIndex] = true;
         const pos = chunkIndex * file.chunkSize;
@@ -176,31 +191,31 @@ export function listenForDataChannel(peer, callbacks = {}) {
       }
 
       const now = Date.now();
-      const deltaSec = (now - lastTime) / 1000;
+      const deltaSec = (now - state.lastTime) / 1000;
       if (deltaSec >= 0.4) {
-        activeFile.lastSpeedMBps = ((activeFile.receivedBytes - lastBytes) / (1024 * 1024)) / deltaSec;
-        lastTime = now;
-        lastBytes = activeFile.receivedBytes;
+        file.lastSpeedMBps = (file.receivedBytes - state.lastBytes) / (1024 * 1024) / deltaSec;
+        state.lastTime = now;
+        state.lastBytes = file.receivedBytes;
       }
-      const speedMBps = activeFile.lastSpeedMBps || 0;
+      const speedMBps = file.lastSpeedMBps || 0;
 
-      const percent = Math.min(100, Math.round((activeFile.receivedBytes / activeFile.size) * 100));
-      const remainingBytes = Math.max(0, activeFile.size - activeFile.receivedBytes);
+      const percent = Math.min(100, Math.round((file.receivedBytes / file.size) * 100));
+      const remainingBytes = Math.max(0, file.size - file.receivedBytes);
       const eta = speedMBps > 0 ? Math.round(remainingBytes / (speedMBps * 1024 * 1024)) : 0;
 
       // Throttle UI progress updates to ~6 times/sec to keep receiver CPU free
       if (
-        !activeFile.lastProgressUpdate ||
-        now - activeFile.lastProgressUpdate >= 150 ||
-        activeFile.receivedChunksCount >= activeFile.totalChunks
+        !file.lastProgressUpdate ||
+        now - file.lastProgressUpdate >= 150 ||
+        file.receivedChunksCount >= file.totalChunks
       ) {
-        activeFile.lastProgressUpdate = now;
+        file.lastProgressUpdate = now;
         if (callbacks.onProgress) {
           callbacks.onProgress({
-            id: activeFile.id,
-            name: activeFile.name,
-            receivedBytes: activeFile.receivedBytes,
-            totalBytes: activeFile.size,
+            id: file.id,
+            name: file.name,
+            receivedBytes: file.receivedBytes,
+            totalBytes: file.size,
             percent,
             speedMBps: speedMBps.toFixed(1),
             eta
@@ -208,122 +223,126 @@ export function listenForDataChannel(peer, callbacks = {}) {
         }
       }
 
-      if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
+      if (file.receivedChunksCount >= file.totalChunks) {
         await finishActiveFile();
       }
     }
   }
 
-  peer.ondatachannel = (event) => {
-    const channel = event.channel;
-    channel.binaryType = "arraybuffer";
-    receivedChannels.push(channel);
+  function attach(peer) {
+    peer.ondatachannel = (event) => {
+      const channel = event.channel;
+      channel.binaryType = "arraybuffer";
+      state.channels.push(channel);
 
-    channel.onopen = () => {
-      openCount++;
-      if (openCount === 1) {
-        console.log("Receiver DataChannels connected");
-        if (callbacks.onOpen) callbacks.onOpen(channel);
-      }
-    };
-
-    channel.onclose = () => {
-      if (callbacks.onClose) callbacks.onClose();
-    };
-
-    channel.onerror = (err) => {
-      if (callbacks.onError) callbacks.onError(err);
-    };
-
-    channel.onmessage = async (event) => {
-      // 1. Handle JSON Control Messages
-      if (typeof event.data === "string") {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === "FILE_START") {
-            activeFile = {
-              id: msg.id,
-              name: msg.name,
-              size: msg.size,
-              mimeType: msg.mimeType || "application/octet-stream",
-              totalChunks: msg.totalChunks,
-              chunkSize: msg.chunkSize || CHUNK_SIZE,
-              chunks: new Array(msg.totalChunks),
-              receivedChunksCount: 0,
-              receivedBytes: 0,
-              startTime: Date.now(),
-              lastProgressUpdate: 0,
-              opfsHandle: null,
-              opfsWritable: null,
-              writePromises: []
-            };
-
-            try {
-              if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.getDirectory) {
-                const root = await navigator.storage.getDirectory();
-                const tempName = `p2p_${Date.now()}_${msg.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-                activeFile.opfsHandle = await root.getFileHandle(tempName, { create: true });
-                activeFile.opfsWritable = await activeFile.opfsHandle.createWritable();
-              }
-            } catch (err) {
-              console.warn("OPFS direct-to-disk unavailable, using RAM fallback:", err);
-              activeFile.opfsWritable = null;
-            }
-
-            lastTime = Date.now();
-            lastBytes = 0;
-            if (callbacks.onFileStart) callbacks.onFileStart(activeFile);
-
-            // Handle zero-byte files cleanly
-            if (activeFile.totalChunks === 0) {
-              await finishActiveFile();
-              return;
-            }
-
-            // Flush any chunks that arrived slightly ahead of FILE_START
-            if (pendingChunks.length > 0) {
-              const buffered = pendingChunks;
-              pendingChunks = [];
-              for (const buf of buffered) {
-                await processChunkBuffer(buf);
-              }
-            }
-          } else if (msg.type === "FILE_END" && activeFile) {
-            if (activeFile.receivedChunksCount >= activeFile.totalChunks) {
-              await finishActiveFile();
-            } else {
-              activeFile.endSignaled = true;
-            }
-          }
-        } catch (e) {
-          console.error("Error parsing control message:", e);
+      channel.onopen = () => {
+        state.openCount++;
+        if (!state.openFired) {
+          state.openFired = true;
+          console.log("Receiver DataChannels connected");
+          if (callbacks.onOpen) callbacks.onOpen(channel);
         }
-        return;
-      }
+      };
 
-      // 2. Handle Binary Data Chunks with 4-byte chunk index prefix
-      if (event.data instanceof ArrayBuffer) {
-        if (!activeFile) {
-          pendingChunks.push(event.data);
+      channel.onclose = () => {
+        if (callbacks.onClose) callbacks.onClose();
+      };
+
+      channel.onerror = (err) => {
+        if (callbacks.onError) callbacks.onError(err);
+      };
+
+      channel.onmessage = async (event) => {
+        // 1. Handle JSON Control Messages
+        if (typeof event.data === "string") {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === "FILE_START") {
+              state.activeFile = {
+                id: msg.id,
+                name: msg.name,
+                size: msg.size,
+                mimeType: msg.mimeType || "application/octet-stream",
+                totalChunks: msg.totalChunks,
+                chunkSize: msg.chunkSize || CHUNK_SIZE,
+                chunks: new Array(msg.totalChunks),
+                receivedChunksCount: 0,
+                receivedBytes: 0,
+                startTime: Date.now(),
+                lastProgressUpdate: 0,
+                opfsHandle: null,
+                opfsWritable: null,
+                writePromises: []
+              };
+
+              try {
+                if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.getDirectory) {
+                  const root = await navigator.storage.getDirectory();
+                  const tempName = `p2p_${Date.now()}_${msg.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+                  state.activeFile.opfsHandle = await root.getFileHandle(tempName, { create: true });
+                  state.activeFile.opfsWritable = await state.activeFile.opfsHandle.createWritable();
+                }
+              } catch (err) {
+                console.warn("OPFS direct-to-disk unavailable, using RAM fallback:", err);
+                state.activeFile.opfsWritable = null;
+              }
+
+              state.lastTime = Date.now();
+              state.lastBytes = 0;
+              if (callbacks.onFileStart) callbacks.onFileStart(state.activeFile);
+
+              // Handle zero-byte files cleanly
+              if (state.activeFile.totalChunks === 0) {
+                await finishActiveFile();
+                return;
+              }
+
+              // Flush any chunks that arrived slightly ahead of FILE_START
+              if (state.pendingChunks.length > 0) {
+                const buffered = state.pendingChunks;
+                state.pendingChunks = [];
+                for (const buf of buffered) {
+                  await processChunkBuffer(buf);
+                }
+              }
+            } else if (msg.type === "FILE_END" && state.activeFile) {
+              if (state.activeFile.receivedChunksCount >= state.activeFile.totalChunks) {
+                await finishActiveFile();
+              } else {
+                state.activeFile.endSignaled = true;
+              }
+            }
+          } catch (e) {
+            console.error("Error parsing control message:", e);
+          }
           return;
         }
-        await processChunkBuffer(event.data);
-      }
+
+        // 2. Handle Binary Data Chunks with 4-byte chunk index prefix
+        if (event.data instanceof ArrayBuffer) {
+          if (!state.activeFile) {
+            state.pendingChunks.push(event.data);
+            return;
+          }
+          await processChunkBuffer(event.data);
+        }
+      };
     };
-  };
+  }
 
   async function finishActiveFile() {
-    if (!activeFile || activeFile.finished) return;
-    activeFile.finished = true;
+    const file = state.activeFile;
+    if (!file || file.finished) return;
+    file.finished = true;
 
     let blob = null;
 
-    if (activeFile.opfsWritable) {
+    if (file.opfsWritable) {
       try {
-        await Promise.all(activeFile.writePromises);
-        await activeFile.opfsWritable.close();
-        const diskFile = await activeFile.opfsHandle.getFile();
-        blob = diskFile.slice(0, activeFile.size, activeFile.mimeType);
+        await Promise.all(file.writePromises);
+        await file.opfsWritable.close();
+        const diskFile = await file.opfsHandle.getFile();
+        blob = diskFile.slice(0, file.size, file.mimeType);
       } catch (err) {
         console.warn("OPFS close failed, using memory fallback:", err);
       }
@@ -331,29 +350,27 @@ export function listenForDataChannel(peer, callbacks = {}) {
 
     if (!blob) {
       blob = new Blob(
-        activeFile.chunks.filter(
+        file.chunks.filter(
           (c) => c instanceof ArrayBuffer || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(c))
         ),
-        { type: activeFile.mimeType }
+        { type: file.mimeType }
       );
     }
 
-    const finishedId = activeFile.id;
+    const finishedId = file.id;
     const fileResult = {
       id: finishedId,
-      name: activeFile.name,
-      size: activeFile.size,
+      name: file.name,
+      size: file.size,
       blob: blob,
       url: URL.createObjectURL(blob)
     };
     if (callbacks.onFileComplete) callbacks.onFileComplete(fileResult);
-    activeFile = null;
+    state.activeFile = null;
 
-    // Acknowledge the completed file. The sender keeps its lanes unordered for
-    // speed, so without this gate the next file's FILE_START could arrive
-    // before this file's last few chunks, and those chunks (their indexes
-    // restart at 0) would be written into the wrong file.
-    for (const ch of receivedChannels) {
+    // Acknowledge on every lane. Lanes are unordered for speed, so the next
+    // file must not start until this one's tail chunks are safely written.
+    for (const ch of state.channels) {
       if (ch && ch.readyState === "open") {
         try {
           ch.send(JSON.stringify({ type: "FILE_DONE", id: finishedId }));
@@ -361,6 +378,15 @@ export function listenForDataChannel(peer, callbacks = {}) {
       }
     }
   }
+
+  return { attach, state, finishActiveFile };
+}
+
+// Backwards-compatible helper for the single-connection (QR) path.
+export function listenForDataChannel(peer, callbacks = {}) {
+  const receiver = createReceiver(callbacks);
+  receiver.attach(peer);
+  return receiver;
 }
 
 // SENDER: Creates offer & waits for ICE candidates
@@ -478,17 +504,59 @@ function waitForIceGathering(peer, timeoutMs = 800) {
 // and each lane only receives more data when its send buffer drains, so we
 // never pile megabytes of JavaScript queue on top of SCTP.
 export async function sendFile(channels, file, onProgress, isCancelled = () => false) {
-  const channelList = (Array.isArray(channels) ? channels : [channels]).filter(
-    (c) => c && c.readyState === "open"
-  );
+  // Keep every lane, including the ones still opening: parallel connections
+  // finish ICE at different times, and sendFile is called as soon as the first
+  // one is ready. `openChannels` re-filters on every pick, so late lanes are
+  // pulled into the stripe automatically instead of sitting idle.
+  const allChannels = (Array.isArray(channels) ? channels : [channels]).filter(Boolean);
+  const openChannels = () => allChannels.filter((c) => c.readyState === "open");
 
-  if (channelList.length === 0) {
+  if (openChannels().length === 0) {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        allChannels.forEach((c) => c.removeEventListener("open", finish));
+        resolve();
+      };
+      const timer = setTimeout(finish, 8000);
+      allChannels.forEach((c) => c.addEventListener("open", finish));
+    });
+  }
+
+  if (openChannels().length === 0) {
     throw new Error("No open DataChannels available");
   }
 
-  const controlChannel = channelList[0];
+  const controlChannel = openChannels()[0];
   const fileId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+  // Register the FILE_DONE listener before anything is sent. A zero-byte file
+  // is acknowledged immediately after FILE_START, which is earlier than the
+  // 15 ms metadata delay below, so attaching the listener at the end of the
+  // transfer would miss the ack and stall for the full timeout.
+  const donePromise = new Promise((resolve) => {
+    let done = false;
+    const onMessage = (event) => {
+      if (typeof event.data !== "string") return;
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg && msg.type === "FILE_DONE" && msg.id === fileId) finish();
+      } catch (e) {}
+    };
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      allChannels.forEach((c) => c.removeEventListener("message", onMessage));
+      resolve();
+    };
+    const timer = setTimeout(finish, 60000);
+    allChannels.forEach((c) => c.addEventListener("message", onMessage));
+  });
 
   // 1. Send metadata header on control channel
   const meta = {
@@ -509,8 +577,6 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   let lastTime = Date.now();
   let lastBytes = 0;
   let lastSpeedMBps = 0;
-
-  const openChannels = () => channelList.filter((c) => c.readyState === "open");
 
   // Pick the lane with the least queued data.
   const pickLane = () => {
@@ -611,29 +677,8 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   // 3. Send finish control packet, then wait for the receiver to confirm the
   // file is fully written. Lanes are unordered, so starting the next file
   // before this one's tail chunks land would mix their indexes together.
-  const waitForDone = () =>
-    new Promise((resolve) => {
-      let done = false;
-      const onMessage = (event) => {
-        if (typeof event.data !== "string") return;
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg && msg.type === "FILE_DONE" && msg.id === fileId) finish();
-        } catch (e) {}
-      };
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        channelList.forEach((c) => c.removeEventListener("message", onMessage));
-        resolve();
-      };
-      const timer = setTimeout(finish, 60000);
-      channelList.forEach((c) => c.addEventListener("message", onMessage));
-    });
-
   controlChannel.send(JSON.stringify({ type: "FILE_END", id: fileId }));
-  await waitForDone();
+  await donePromise;
 }
 
 // Reports the path the live connection actually took. This is more than a

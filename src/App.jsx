@@ -8,7 +8,7 @@ import TransferProgress from "./components/TransferProgress";
 import {
   createPeerConnection,
   setupDataChannel,
-  listenForDataChannel,
+  createReceiver,
   createOffer,
   createAnswer,
   acceptAnswer,
@@ -16,7 +16,9 @@ import {
   hasRealLocalIp,
   unlockLocalIpPermission,
   TURN_AVAILABLE,
-  getConnectionDetails
+  getConnectionDetails,
+  PARALLEL_CONNECTIONS,
+  CHANNELS_PER_CONNECTION
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
 import { connectSignalBus, signalTopics, listen, publish, publishAll } from "./utils/signaling";
@@ -65,6 +67,7 @@ export default function App() {
   const [updateNote, setUpdateNote] = useState("");
 
   const peerRef = useRef(null);
+  const peersRef = useRef([]);
   const channelRef = useRef(null);
   const pollTimerRef = useRef(null);
   const signalClientsRef = useRef(null);
@@ -145,6 +148,23 @@ export default function App() {
     }
   };
 
+  // Closes every striped RTCPeerConnection, not just the first one.
+  const closePeers = () => {
+    const peers =
+      peersRef.current && peersRef.current.length
+        ? peersRef.current
+        : peerRef.current
+        ? [peerRef.current]
+        : [];
+    peers.forEach((p) => {
+      try {
+        p.close();
+      } catch (e) {}
+    });
+    peersRef.current = [];
+    peerRef.current = null;
+  };
+
   // Silent background check for APK updates (only inside the Android app)
   const checkForUpdates = async (manual = false) => {
     if (!IS_NATIVE_APP) {
@@ -198,11 +218,7 @@ export default function App() {
       releaseWakeLock();
       clearPolling();
       closeChannels();
-      if (peerRef.current) {
-        try {
-          peerRef.current.close();
-        } catch (e) {}
-      }
+      closePeers();
     };
   }, []);
 
@@ -210,12 +226,7 @@ export default function App() {
     releaseWakeLock();
     clearPolling();
     closeChannels();
-    if (peerRef.current) {
-      try {
-        peerRef.current.close();
-      } catch (e) {}
-    }
-    peerRef.current = null;
+    closePeers();
     cancelTransferRef.current = false;
     isConnectedRef.current = false;
     activeRoomCodeRef.current = null;
@@ -260,6 +271,7 @@ export default function App() {
     setIsConnected(true);
     clearPolling();
     closeChannels();
+    closePeers();
     requestWakeLock();
 
     if (roleRef.current === "send") {
@@ -324,22 +336,55 @@ export default function App() {
   };
 
   const describeRoute = async () => {
-    const info = await getConnectionDetails(peerRef.current);
-    if (!info) return;
-    console.log("Connection path:", info);
-    setLinkInfo(info);
-    setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
+    const peers =
+      peersRef.current && peersRef.current.length
+        ? peersRef.current
+        : peerRef.current
+        ? [peerRef.current]
+        : [];
+
+    // Report the first stripe that actually has a selected candidate pair.
+    for (const peer of peers) {
+      const info = await getConnectionDetails(peer);
+      if (!info) continue;
+      console.log("Connection path:", info);
+      setLinkInfo(info);
+      setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
+      return;
+    }
   };
 
-  const handlePeerStateChange = async (state) => {
+  const handlePeerStateChange = async (state, sourcePeer) => {
     if (relayActiveRef.current) return;
     if (state === "checking" || state === "connecting") {
       setLinkFailed(false);
-      setStatusMessage("Connecting to the other device…");
+      if (!isConnectedRef.current) setStatusMessage("Connecting to the other device…");
     } else if (state === "connected" || state === "completed") {
       setLinkFailed(false);
       describeRoute();
     } else if (state === "failed") {
+      // With striped connections, one stripe failing is fine as long as
+      // another is connected or still negotiating.
+      if (isConnectedRef.current) return;
+      const peers =
+        peersRef.current && peersRef.current.length
+          ? peersRef.current
+          : peerRef.current
+          ? [peerRef.current]
+          : [];
+      const stillAlive = peers.some(
+        (p) =>
+          p !== sourcePeer &&
+          (p.connectionState === "connected" ||
+            p.connectionState === "connecting" ||
+            p.iceConnectionState === "connected" ||
+            p.iceConnectionState === "checking")
+      );
+      if (stillAlive) {
+        console.log("One connection stripe failed; others are still negotiating.");
+        return;
+      }
+
       const switched = await tryLocalRelayFallback();
       if (switched) return;
 
@@ -358,7 +403,18 @@ export default function App() {
         );
       }
     } else if (state === "disconnected" && isConnectedRef.current) {
-      setStatusMessage("Peer disconnected.");
+      const peers =
+        peersRef.current && peersRef.current.length
+          ? peersRef.current
+          : peerRef.current
+          ? [peerRef.current]
+          : [];
+      const anyAlive = peers.some(
+        (p) =>
+          p !== sourcePeer &&
+          (p.connectionState === "connected" || p.iceConnectionState === "connected")
+      );
+      if (!anyAlive) setStatusMessage("Peer disconnected.");
     }
   };
 
@@ -374,12 +430,7 @@ export default function App() {
 
     clearPolling();
     closeChannels();
-    if (peerRef.current) {
-      try {
-        peerRef.current.close();
-      } catch (e) {}
-      peerRef.current = null;
-    }
+    closePeers();
     isConnectedRef.current = false;
     setIsConnected(false);
     setIsJoining(false);
@@ -424,35 +475,107 @@ export default function App() {
     setLinkInfo(null);
 
     try {
-      const peer = createPeerConnection(handlePeerStateChange);
-      peerRef.current = peer;
+      const stripes = [];
+      const allChannels = [];
+      let openStripes = 0;
+      let expectedStripes = PARALLEL_CONNECTIONS;
+      let uiConnected = false;
+      let sendStarted = false;
+      let graceTimer = null;
 
-      const channels = setupDataChannel(peer, "p2p-transfer", {
-        onOpen: (openChannels) => {
-          clearPolling();
-          isConnectedRef.current = true;
-          setIsConnected(true);
-          setStatusMessage("Connected! Sending files...");
-          requestWakeLock();
-          describeRoute();
-          setTimeout(describeRoute, 2500);
-          startSendingFiles(openChannels);
-        },
-        onClose: () => {
-          isConnectedRef.current = false;
-          setIsConnected(false);
-          setStatusMessage("Connection closed.");
-        },
-        onError: (err) => {
-          console.error("Sender channel error:", err);
-          setStatusMessage("Transfer error occurred.");
+      const beginSend = () => {
+        if (sendStarted) return;
+        sendStarted = true;
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (isConnectedRef.current) startSendingFiles(allChannels);
+      };
+
+      const makeStripe = (index) => {
+        let peer;
+        // Passing the peer through lets state changes distinguish "this stripe
+        // failed" from "every stripe failed".
+        peer = createPeerConnection((state) => handlePeerStateChange(state, peer));
+
+        const channels = setupDataChannel(
+          peer,
+          `p2p-transfer-${index}`,
+          {
+            onOpen: () => {
+              openStripes += 1;
+              if (!uiConnected) {
+                uiConnected = true;
+                clearPolling();
+                isConnectedRef.current = true;
+                setIsConnected(true);
+                setStatusMessage("Connected! Sending files...");
+                requestWakeLock();
+                describeRoute();
+                setTimeout(describeRoute, 2500);
+              }
+              // Start as soon as every stripe is up; otherwise give slower
+              // stripes a short grace period and let sendFile pull them in
+              // when they open mid-transfer.
+              if (openStripes >= expectedStripes) {
+                beginSend();
+              } else if (!graceTimer) {
+                graceTimer = setTimeout(beginSend, 2500);
+              }
+            },
+            onClose: () => {
+              const anyOpen = allChannels.some((c) => c.readyState === "open");
+              if (!anyOpen && isConnectedRef.current) {
+                isConnectedRef.current = false;
+                setIsConnected(false);
+                setStatusMessage("Connection closed.");
+              }
+            },
+            onError: (err) => {
+              console.error("Sender channel error:", err);
+              setStatusMessage("Transfer error occurred.");
+            }
+          },
+          CHANNELS_PER_CONNECTION
+        );
+
+        stripes.push({ peer, channels });
+        allChannels.push(...channels);
+      };
+
+      for (let i = 0; i < PARALLEL_CONNECTIONS; i++) makeStripe(i);
+
+      peersRef.current = stripes.map((s) => s.peer);
+      peerRef.current = stripes[0] ? stripes[0].peer : null;
+      channelRef.current = allChannels;
+
+      // One offer/answer pair per stripe. In parallel each ICE gather takes
+      // ~1.8 s, so the whole batch still finishes in about one gather.
+      const settled = await Promise.allSettled(stripes.map((s) => createOffer(s.peer)));
+      const active = [];
+      settled.forEach((result, i) => {
+        if (result.status === "fulfilled") {
+          active.push({ peer: stripes[i].peer, offer: result.value });
+        } else {
+          console.warn("Stripe offer failed:", result.reason);
+          try {
+            stripes[i].peer.close();
+          } catch (e) {}
         }
       });
-      channelRef.current = channels;
+      if (active.length === 0) throw new Error("Could not create any data connection");
 
-      const offer = await createOffer(peer);
-      const compressed = await compressData(offer);
-      setOfferCode(compressed);
+      expectedStripes = active.length;
+      peersRef.current = active.map((a) => a.peer);
+      peerRef.current = active[0].peer;
+
+      const offers = active.map((a) => a.offer);
+      const compressedAll = await compressData({ offers });
+      // The QR code has to stay scannable, so it carries a single connection.
+      // The MQTT path sends every stripe.
+      const compressedQr = await compressData(offers[0]);
+      setOfferCode(compressedQr);
 
       // Generate 4-digit code immediately so UI is instant
       const code = Math.floor(1000 + Math.random() * 9000).toString();
@@ -468,10 +591,10 @@ export default function App() {
       fetch("/api/room/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, offer: compressed })
+        body: JSON.stringify({ code, offer: compressedAll })
       }).catch(() => {});
 
-      startAnswerListener(code, compressed, session);
+      startAnswerListener(code, compressedAll, session);
     } catch (err) {
       console.error("Offer generation failed:", err);
       setLinkFailed(true);
@@ -484,13 +607,41 @@ export default function App() {
     let answerHandled = false;
 
     const processAnswer = async (encodedAnswer) => {
-      if (answerHandled || !peerRef.current || !encodedAnswer) return;
+      const peers =
+        peersRef.current && peersRef.current.length
+          ? peersRef.current
+          : peerRef.current
+          ? [peerRef.current]
+          : [];
+      if (answerHandled || peers.length === 0 || !encodedAnswer) return;
       answerHandled = true;
       clearPolling();
       try {
-        const answer = await decompressData(encodedAnswer);
+        const decoded = await decompressData(encodedAnswer);
+        // A striped sender gets { answers: [...] }; a single-connection QR
+        // pairing (or an older build) gets one bare answer.
+        const answers =
+          decoded && Array.isArray(decoded.answers) ? decoded.answers : [decoded];
         setStatusMessage("Receiver found! Establishing direct link...");
-        await acceptAnswer(peerRef.current, answer);
+
+        await Promise.all(
+          answers.map((answer, i) =>
+            peers[i]
+              ? acceptAnswer(peers[i], answer).catch((err) =>
+                  console.warn(`Stripe ${i} answer rejected:`, err)
+                )
+              : Promise.resolve()
+          )
+        );
+        // Extra stripes that got no answer are useless; close them so they
+        // cannot trip the failure watchdog later.
+        peers.forEach((p, i) => {
+          if (i >= answers.length) {
+            try {
+              p.close();
+            } catch (e) {}
+          }
+        });
 
         linkWatchdogRef.current = setTimeout(() => {
           if (!isConnectedRef.current) {
@@ -567,8 +718,27 @@ export default function App() {
     try {
       clearPolling();
       setStatusMessage("Connecting to receiver...");
-      const answer = await decompressData(scannedCode);
-      await acceptAnswer(peerRef.current, answer);
+      const decoded = await decompressData(scannedCode);
+      const answers = decoded && Array.isArray(decoded.answers) ? decoded.answers : [decoded];
+      const peers =
+        peersRef.current && peersRef.current.length
+          ? peersRef.current
+          : peerRef.current
+          ? [peerRef.current]
+          : [];
+
+      if (peers.length === 0) throw new Error("No connection to answer");
+      await Promise.all(
+        answers.map((answer, i) => (peers[i] ? acceptAnswer(peers[i], answer) : Promise.resolve()))
+      );
+      // The QR offer contains one stripe, so retire the unused ones.
+      peers.forEach((p, i) => {
+        if (i >= answers.length) {
+          try {
+            p.close();
+          } catch (e) {}
+        }
+      });
     } catch (err) {
       console.error("Failed to process receiver answer:", err);
       setStatusMessage("Invalid QR Code. Please scan the receiver's code again.");
@@ -626,12 +796,7 @@ export default function App() {
 
     clearPolling();
     closeChannels();
-    if (peerRef.current) {
-      try {
-        peerRef.current.close();
-      } catch (e) {}
-      peerRef.current = null;
-    }
+    closePeers();
     isConnectedRef.current = false;
     setIsConnected(false);
     setLinkRoute(null);
@@ -670,8 +835,8 @@ export default function App() {
         if (activeRoomCodeRef.current !== code) return;
 
         setStatusMessage("Generating connection answer...");
-        await setupReceiverPeer(offer, async (answer) => {
-          encodedAnswer = await compressData(answer);
+        await setupReceiverPeer(offer, async (encoded) => {
+          encodedAnswer = encoded;
           setStatusMessage("Answer sent! Establishing direct link...");
           linkWatchdogRef.current = setTimeout(() => {
             if (!isConnectedRef.current) {
@@ -746,19 +911,22 @@ export default function App() {
     }
   };
 
-  const setupReceiverPeer = async (offerSdp, onAnswerReady) => {
-    if (peerRef.current) {
-      try {
-        peerRef.current.close();
-      } catch (e) {}
-    }
-    const peer = createPeerConnection(handlePeerStateChange);
-    peerRef.current = peer;
+  // Builds one RTCPeerConnection per offer stripe. All stripes feed the same
+  // receiver assembler, so a file split across them is rebuilt correctly.
+  const setupReceiverPeer = async (offerPayload, onAnswerReady) => {
+    closeChannels();
+    closePeers();
 
-    listenForDataChannel(peer, {
-      onOpen: (channel) => {
+    const offers = Array.isArray(offerPayload && offerPayload.offers)
+      ? offerPayload.offers
+      : Array.isArray(offerPayload)
+      ? offerPayload
+      : [offerPayload];
+
+    const receiver = createReceiver({
+      onOpen: () => {
         clearPolling();
-        channelRef.current = channel;
+        channelRef.current = receiver.state.channels;
         isConnectedRef.current = true;
         setIsConnected(true);
         setStep("transferring");
@@ -768,9 +936,12 @@ export default function App() {
         setTimeout(describeRoute, 2500);
       },
       onClose: () => {
-        isConnectedRef.current = false;
-        setIsConnected(false);
-        setStatusMessage("Connection closed.");
+        const anyOpen = receiver.state.channels.some((c) => c.readyState === "open");
+        if (!anyOpen && isConnectedRef.current) {
+          isConnectedRef.current = false;
+          setIsConnected(false);
+          setStatusMessage("Connection closed.");
+        }
       },
       onFileStart: (fileMeta) => {
         setCurrentTransfer({
@@ -798,12 +969,39 @@ export default function App() {
       }
     });
 
-    const answer = await createAnswer(peer, offerSdp);
-    const compressed = await compressData(answer);
+    const peers = offers.map((offerSdp) => {
+      let peer;
+      peer = createPeerConnection((state) => handlePeerStateChange(state, peer));
+      receiver.attach(peer);
+      return peer;
+    });
+
+    const settled = await Promise.allSettled(
+      peers.map((peer, i) => createAnswer(peer, offers[i]))
+    );
+
+    const active = [];
+    settled.forEach((result, i) => {
+      if (result.status === "fulfilled") {
+        active.push({ peer: peers[i], answer: result.value });
+      } else {
+        console.warn(`Stripe ${i} answer failed:`, result.reason);
+        try {
+          peers[i].close();
+        } catch (e) {}
+      }
+    });
+    if (active.length === 0) throw new Error("Could not answer any data connection");
+
+    peersRef.current = active.map((a) => a.peer);
+    peerRef.current = active[0].peer;
+
+    const answers = active.map((a) => a.answer);
+    const compressed = await compressData({ answers });
     setAnswerCode(compressed);
 
     if (onAnswerReady) {
-      await onAnswerReady(answer);
+      await onAnswerReady(compressed);
     }
   };
 
