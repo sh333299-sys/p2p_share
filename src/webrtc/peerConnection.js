@@ -1,9 +1,19 @@
 // src/webrtc/peerConnection.js
 // High-Speed Multi-Channel WebRTC File Streaming Engine
 
-const CHUNK_SIZE = 128 * 1024; // 128 KB per chunk
-const BUFFER_THRESHOLD = 4 * 1024 * 1024; // 4 MB backpressure threshold per channel
+// 240 KB payload + 4 byte index = 245 764 bytes, still under the 256 KB
+// SCTP maximum message size that Chromium (Android WebView) negotiates while
+// nearly doubling the old 128 KB chunks. Bigger chunks mean fewer JS round
+// trips and fewer SCTP/DTLS records per byte of file data.
+const CHUNK_SIZE = 240 * 1024;
+// Backpressure: stop feeding a lane once it queues HIGH bytes, resume when it
+// drains below LOW. Keeping the queue modest keeps latency low without ever
+// starving the SCTP send buffer.
+const BUFFER_HIGH = 1024 * 1024;
+const BUFFER_LOW = 512 * 1024;
 const NUM_CHANNELS = 4; // 4 Parallel DataChannels for multi-core network striping
+const PREFETCH_CHUNKS = 4; // disk reads kept in flight ahead of the network
+const MAX_PENDING_OPFS_WRITES = 24; // cap receiver disk-write backlog
 
 // --- ICE configuration -------------------------------------------------------
 // STUN lets peers discover their public address. TURN is the only way to connect
@@ -92,14 +102,18 @@ export function setupDataChannel(peer, label = "p2p-transfer", callbacks = {}) {
   let hasTriggeredOpen = false;
 
   for (let i = 0; i < NUM_CHANNELS; i++) {
+    // Unordered + reliable: every chunk carries its index and is reassembled
+    // by index, so ordering buys nothing. Dropping it removes SCTP
+    // head-of-line blocking — the single biggest throughput killer on a lossy
+    // Wi-Fi/hotspot link, where one lost packet used to stall all lanes.
     const ch = peer.createDataChannel(`${label}-${i}`, {
-      ordered: true
+      ordered: false
     });
     ch.binaryType = "arraybuffer";
 
     ch.onopen = () => {
       openCount++;
-      ch.bufferedAmountLowThreshold = BUFFER_THRESHOLD;
+      ch.bufferedAmountLowThreshold = BUFFER_LOW;
       if (!hasTriggeredOpen) {
         hasTriggeredOpen = true;
         console.log(`Parallel DataChannels opening (${openCount}/${NUM_CHANNELS})`);
@@ -134,24 +148,31 @@ export function listenForDataChannel(peer, callbacks = {}) {
 
   async function processChunkBuffer(buffer) {
     if (!activeFile || buffer.byteLength < 4) return;
+    const file = activeFile;
 
     const view = new DataView(buffer);
     const chunkIndex = view.getUint32(0, false);
-    const payload = buffer.slice(4);
+    // Zero-copy view of the payload (no 240 KB slice per chunk).
+    const payload = new Uint8Array(buffer, 4);
 
-    if (!activeFile.chunks[chunkIndex]) {
-      activeFile.receivedChunksCount++;
-      activeFile.receivedBytes += payload.byteLength;
+    if (!file.chunks[chunkIndex]) {
+      file.receivedChunksCount++;
+      file.receivedBytes += payload.byteLength;
 
-      // Stream directly to physical disk if OPFS writable is available
-      if (activeFile.opfsWritable) {
-        activeFile.chunks[chunkIndex] = true;
-        const pos = chunkIndex * activeFile.chunkSize;
-        activeFile.writePromises.push(
-          activeFile.opfsWritable.write({ type: "write", position: pos, data: payload }).catch(() => {})
+      // Stream directly to physical disk if OPFS writable is available.
+      // Cap the number of queued writes so a slow phone flash cannot balloon
+      // memory usage by holding thousands of chunk buffers at once.
+      if (file.opfsWritable) {
+        file.chunks[chunkIndex] = true;
+        const pos = chunkIndex * file.chunkSize;
+        file.writePromises.push(
+          file.opfsWritable.write({ type: "write", position: pos, data: payload }).catch(() => {})
         );
+        if (file.writePromises.length >= MAX_PENDING_OPFS_WRITES) {
+          await file.writePromises.shift();
+        }
       } else {
-        activeFile.chunks[chunkIndex] = payload;
+        file.chunks[chunkIndex] = payload;
       }
 
       const now = Date.now();
@@ -310,13 +331,16 @@ export function listenForDataChannel(peer, callbacks = {}) {
 
     if (!blob) {
       blob = new Blob(
-        activeFile.chunks.filter((c) => c instanceof ArrayBuffer),
+        activeFile.chunks.filter(
+          (c) => c instanceof ArrayBuffer || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(c))
+        ),
         { type: activeFile.mimeType }
       );
     }
 
+    const finishedId = activeFile.id;
     const fileResult = {
-      id: activeFile.id,
+      id: finishedId,
       name: activeFile.name,
       size: activeFile.size,
       blob: blob,
@@ -324,6 +348,18 @@ export function listenForDataChannel(peer, callbacks = {}) {
     };
     if (callbacks.onFileComplete) callbacks.onFileComplete(fileResult);
     activeFile = null;
+
+    // Acknowledge the completed file. The sender keeps its lanes unordered for
+    // speed, so without this gate the next file's FILE_START could arrive
+    // before this file's last few chunks, and those chunks (their indexes
+    // restart at 0) would be written into the wrong file.
+    for (const ch of receivedChannels) {
+      if (ch && ch.readyState === "open") {
+        try {
+          ch.send(JSON.stringify({ type: "FILE_DONE", id: finishedId }));
+        } catch (e) {}
+      }
+    }
   }
 }
 
@@ -432,7 +468,15 @@ function waitForIceGathering(peer, timeoutMs = 800) {
   });
 }
 
-// SENDER: Parallel 4-Channel Multi-Lane File Streamer
+// SENDER: Parallel multi-lane file streamer.
+//
+// The file is split into fixed CHUNK_SIZE slices. Reading with File.stream()
+// looked faster but its read sizes are arbitrary (64 KB, 320 KB, 704 KB, ...),
+// so the number of chunks actually sent did not match totalChunks in the
+// header — large reads even exceeded the SCTP maximum message size. Fixed
+// slices keep the index space exact, a small read-ahead hides disk latency,
+// and each lane only receives more data when its send buffer drains, so we
+// never pile megabytes of JavaScript queue on top of SCTP.
 export async function sendFile(channels, file, onProgress, isCancelled = () => false) {
   const channelList = (Array.isArray(channels) ? channels : [channels]).filter(
     (c) => c && c.readyState === "open"
@@ -466,49 +510,45 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   let lastBytes = 0;
   let lastSpeedMBps = 0;
 
-  // Helper: Find open channel with least buffer backlog
-  const getOptimalChannel = async () => {
-    while (true) {
-      if (isCancelled()) throw new Error("Transfer cancelled by user");
+  const openChannels = () => channelList.filter((c) => c.readyState === "open");
 
-      const openChannels = (Array.isArray(channels) ? channels : [channels]).filter(
-        (c) => c && c.readyState === "open"
-      );
-      if (openChannels.length === 0) {
-        throw new Error("DataChannel closed during transfer");
-      }
-
-      let best = openChannels[0];
-      for (let i = 1; i < openChannels.length; i++) {
-        if (openChannels[i].bufferedAmount < best.bufferedAmount) {
-          best = openChannels[i];
-        }
-      }
-
-      if (best.bufferedAmount <= BUFFER_THRESHOLD) {
-        return best;
-      }
-
-      await new Promise((resolve) => {
-        let resolved = false;
-        const handler = () => {
-          if (!resolved) {
-            resolved = true;
-            openChannels.forEach((c) => c.removeEventListener("bufferedamountlow", handler));
-            resolve();
-          }
-        };
-        openChannels.forEach((c) => c.addEventListener("bufferedamountlow", handler));
-        setTimeout(handler, 100);
-      });
+  // Pick the lane with the least queued data.
+  const pickLane = () => {
+    const open = openChannels();
+    if (open.length === 0) throw new Error("DataChannel closed during transfer");
+    let best = open[0];
+    for (let i = 1; i < open.length; i++) {
+      if (open[i].bufferedAmount < best.bufferedAmount) best = open[i];
     }
+    return best;
   };
+
+  // Resolve as soon as any lane drains below its low-water mark (or after a
+  // short fallback, in case the event is missed).
+  const waitForDrain = () =>
+    new Promise((resolve) => {
+      const open = openChannels();
+      if (open.length === 0) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        open.forEach((c) => c.removeEventListener("bufferedamountlow", finish));
+        resolve();
+      };
+      const timer = setTimeout(finish, 25);
+      open.forEach((c) => c.addEventListener("bufferedamountlow", finish));
+    });
 
   const updateProgress = (bytes) => {
     const now = Date.now();
     const deltaSec = (now - lastTime) / 1000;
     if (deltaSec >= 0.4) {
-      lastSpeedMBps = ((bytes - lastBytes) / (1024 * 1024)) / deltaSec;
+      lastSpeedMBps = (bytes - lastBytes) / (1024 * 1024) / deltaSec;
       lastTime = now;
       lastBytes = bytes;
     }
@@ -534,62 +574,66 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
     }
   };
 
-  // Helper: Pack chunk index + payload into one zero-copy binary buffer
-  const sendIndexedChunk = async (chunkIndex, rawChunk) => {
-    const targetChannel = await getOptimalChannel();
-    const packet = new Uint8Array(4 + rawChunk.byteLength);
-    const view = new DataView(packet.buffer);
-    view.setUint32(0, chunkIndex, false);
-    packet.set(rawChunk instanceof Uint8Array ? rawChunk : new Uint8Array(rawChunk), 4);
-    targetChannel.send(packet.buffer);
-
-    sentBytes += rawChunk.byteLength;
-    updateProgress(sentBytes);
+  // 2. Fixed-size disk reads with a small look-ahead, sent in order.
+  const reads = [];
+  let readIndex = 0;
+  const startRead = () => {
+    if (readIndex >= totalChunks) return;
+    const index = readIndex++;
+    const start = index * CHUNK_SIZE;
+    const end = Math.min(start + CHUNK_SIZE, file.size);
+    reads.push(file.slice(start, end).arrayBuffer().then((buf) => ({ index, buf })));
   };
+  for (let i = 0; i < Math.min(PREFETCH_CHUNKS, totalChunks); i++) startRead();
 
-  // 2. High-speed disk streaming with ReadableStream
-  if (typeof file.stream === "function") {
-    const reader = file.stream().getReader();
-    let currentChunkIndex = 0;
+  while (reads.length > 0) {
+    if (isCancelled()) throw new Error("Transfer cancelled by user");
 
-    try {
-      while (true) {
-        if (isCancelled()) {
-          reader.cancel();
-          throw new Error("Transfer cancelled by user");
-        }
+    const { index, buf } = await reads.shift();
+    startRead();
 
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        if (value.byteLength <= CHUNK_SIZE) {
-          await sendIndexedChunk(currentChunkIndex++, value);
-        } else {
-          for (let offset = 0; offset < value.byteLength; offset += CHUNK_SIZE) {
-            const sub = value.subarray(offset, Math.min(offset + CHUNK_SIZE, value.byteLength));
-            await sendIndexedChunk(currentChunkIndex++, sub);
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
+    let lane = pickLane();
+    if (lane.bufferedAmount > BUFFER_HIGH) {
+      await waitForDrain();
+      lane = pickLane();
     }
-  } else {
-    let offset = 0;
-    let chunkIndex = 0;
-    while (offset < file.size) {
-      if (isCancelled()) throw new Error("Transfer cancelled by user");
 
-      const chunkBlob = file.slice(offset, offset + CHUNK_SIZE);
-      const buffer = await chunkBlob.arrayBuffer();
-      await sendIndexedChunk(chunkIndex++, new Uint8Array(buffer));
+    // 4-byte big-endian chunk index followed by the payload.
+    const packet = new Uint8Array(4 + buf.byteLength);
+    new DataView(packet.buffer).setUint32(0, index, false);
+    packet.set(new Uint8Array(buf), 4);
+    lane.send(packet.buffer);
 
-      offset += CHUNK_SIZE;
-    }
+    sentBytes += buf.byteLength;
+    updateProgress(sentBytes);
   }
 
-  // 3. Send finish control packet
+  // 3. Send finish control packet, then wait for the receiver to confirm the
+  // file is fully written. Lanes are unordered, so starting the next file
+  // before this one's tail chunks land would mix their indexes together.
+  const waitForDone = () =>
+    new Promise((resolve) => {
+      let done = false;
+      const onMessage = (event) => {
+        if (typeof event.data !== "string") return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg && msg.type === "FILE_DONE" && msg.id === fileId) finish();
+        } catch (e) {}
+      };
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        channelList.forEach((c) => c.removeEventListener("message", onMessage));
+        resolve();
+      };
+      const timer = setTimeout(finish, 60000);
+      channelList.forEach((c) => c.addEventListener("message", onMessage));
+    });
+
   controlChannel.send(JSON.stringify({ type: "FILE_END", id: fileId }));
+  await waitForDone();
 }
 
 // Reports whether the live connection is direct (same Wi-Fi) or relayed,

@@ -49,12 +49,12 @@ function connectOne(broker) {
       }
     };
 
-    const timer = setTimeout(() => finish(new Error("Signaling timeout")), 10000);
+    const timer = setTimeout(() => finish(new Error("Signaling timeout")), 12000);
 
     client.connect({
       useSSL: true,
       cleanSession: true,
-      timeout: 8,
+      timeout: 10,
       keepAliveInterval: 30,
       onSuccess: () => finish(null),
       onFailure: (err) => finish(err || new Error("Signaling connection failed"))
@@ -62,17 +62,42 @@ function connectOne(broker) {
   });
 }
 
-// Tries the public brokers in order and returns the first connected client.
-export async function connectSignalBroker() {
-  let lastError = null;
-  for (const broker of BROKERS) {
-    try {
-      return await connectOne(broker);
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError || new Error("No signaling server available");
+// Connects to every public broker in parallel and returns the shared client
+// list as soon as the first one is ready.
+//
+// Why all of them: each device used to stop at the first broker that answered.
+// If one device landed on broker A and the other on broker B (a slow connect,
+// a background-tab timer delay, a blocked port, ...) they were on different
+// networks and could never see each other. Reaching every reachable broker and
+// publishing/subscribing on all of them guarantees at least one common path.
+// `onClient` fires for the remaining brokers when they connect later, so the
+// caller can subscribe/publish there too.
+export function connectSignalBus(onClient) {
+  const clients = [];
+  return new Promise((resolve, reject) => {
+    let resolved = false;
+    let failed = 0;
+
+    BROKERS.forEach((broker) => {
+      connectOne(broker)
+        .then((client) => {
+          clients.push(client);
+          try {
+            if (onClient) onClient(client, clients);
+          } catch (e) {}
+          if (!resolved) {
+            resolved = true;
+            resolve(clients);
+          }
+        })
+        .catch(() => {
+          failed += 1;
+          if (!resolved && failed === BROKERS.length) {
+            reject(new Error("No signaling server available"));
+          }
+        });
+    });
+  });
 }
 
 export function listen(client, topic, handler) {
@@ -80,7 +105,9 @@ export function listen(client, topic, handler) {
     if (message.destinationName !== topic) return;
     handler(message.payloadString);
   };
-  client.subscribe(topic, { qos: 0 });
+  try {
+    client.subscribe(topic, { qos: 0 });
+  } catch (e) {}
 }
 
 export function publish(client, topic, payload) {
@@ -93,4 +120,12 @@ export function publish(client, topic, payload) {
   } catch (err) {
     return false;
   }
+}
+
+export function publishAll(clients, topic, payload) {
+  let any = false;
+  for (const client of clients) {
+    if (publish(client, topic, payload)) any = true;
+  }
+  return any;
 }

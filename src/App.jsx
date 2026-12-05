@@ -19,7 +19,7 @@ import {
   getConnectionRoute
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
-import { connectSignalBroker, signalTopics, listen, publish } from "./utils/signaling";
+import { connectSignalBus, signalTopics, listen, publish, publishAll } from "./utils/signaling";
 import {
   isLocalRelayAvailable,
   sendFileViaRelay,
@@ -66,7 +66,7 @@ export default function App() {
   const peerRef = useRef(null);
   const channelRef = useRef(null);
   const pollTimerRef = useRef(null);
-  const signalClientRef = useRef(null);
+  const signalClientsRef = useRef(null);
   const signalTimerRef = useRef(null);
   const signalTimeoutRef = useRef(null);
   const linkWatchdogRef = useRef(null);
@@ -109,11 +109,13 @@ export default function App() {
       clearTimeout(signalTimeoutRef.current);
       signalTimeoutRef.current = null;
     }
-    if (signalClientRef.current) {
-      try {
-        signalClientRef.current.disconnect();
-      } catch (e) {}
-      signalClientRef.current = null;
+    if (signalClientsRef.current) {
+      for (const client of signalClientsRef.current) {
+        try {
+          client.disconnect();
+        } catch (e) {}
+      }
+      signalClientsRef.current = null;
     }
     if (linkWatchdogRef.current) {
       clearTimeout(linkWatchdogRef.current);
@@ -499,35 +501,44 @@ export default function App() {
       }
     };
 
+    const topics = signalTopics(code);
+    const offerPayload = { type: "OFFER", offer: encodedOffer, session };
+
+    const handleRawAnswer = async (raw) => {
+      try {
+        const payload = JSON.parse(raw);
+        if (!payload || payload.type !== "ANSWER" || !payload.answer) return;
+        if (payload.session && payload.session !== session) return;
+        await processAnswer(payload.answer);
+      } catch (e) {}
+    };
+
+    // Subscribe and publish on every broker that connects, so both devices
+    // share at least one broker even if their fastest connection differs.
+    const bindClient = (client) => {
+      listen(client, topics.answer, handleRawAnswer);
+      publish(client, topics.offer, offerPayload);
+    };
+
     try {
-      const client = await connectSignalBroker();
+      const clients = await connectSignalBus((client) => bindClient(client));
       if (activeRoomCodeRef.current !== code) {
-        try {
-          client.disconnect();
-        } catch (e) {}
+        clients.forEach((c) => {
+          try {
+            c.disconnect();
+          } catch (e) {}
+        });
         return;
       }
-      signalClientRef.current = client;
-      const topics = signalTopics(code);
-
-      listen(client, topics.answer, async (raw) => {
-        try {
-          const payload = JSON.parse(raw);
-          if (!payload || payload.type !== "ANSWER" || !payload.answer) return;
-          if (payload.session && payload.session !== session) return;
-          await processAnswer(payload.answer);
-        } catch (e) {}
-      });
-
-      const sendOffer = () => {
-        if (answerHandled || !signalClientRef.current) return;
-        publish(client, topics.offer, { type: "OFFER", offer: encodedOffer, session });
-      };
+      signalClientsRef.current = clients;
 
       // Re-publish until the receiver appears: MQTT has no per-IP message
-      // quota, and this makes pairing work even if the receiver joins late.
-      sendOffer();
-      signalTimerRef.current = setInterval(sendOffer, 3000);
+      // quota, and this makes pairing work even if the receiver joins late or
+      // connects through a different broker.
+      signalTimerRef.current = setInterval(() => {
+        if (answerHandled) return;
+        publishAll(signalClientsRef.current || [], topics.offer, offerPayload);
+      }, 3000);
 
       signalTimeoutRef.current = setTimeout(() => {
         if (!isConnectedRef.current && !answerHandled) {
@@ -665,13 +676,14 @@ export default function App() {
         });
 
         const topics = signalTopics(code);
+        const answerPayload = () => ({
+          type: "ANSWER",
+          answer: encodedAnswer,
+          session: offerSession
+        });
         const sendAnswer = () => {
-          if (!encodedAnswer || !signalClientRef.current || isConnectedRef.current) return;
-          publish(signalClientRef.current, topics.answer, {
-            type: "ANSWER",
-            answer: encodedAnswer,
-            session: offerSession
-          });
+          if (!encodedAnswer || isConnectedRef.current) return;
+          publishAll(signalClientsRef.current || [], topics.answer, answerPayload());
         };
         sendAnswer();
         signalTimerRef.current = setInterval(sendAnswer, 2000);
@@ -696,16 +708,17 @@ export default function App() {
 
     try {
       setStatusMessage(`Looking up room ${code}...`);
-      const client = await connectSignalBroker();
+      const topics = signalTopics(code);
+      const clients = await connectSignalBus((client) => listen(client, topics.offer, handleOffer));
       if (activeRoomCodeRef.current !== code) {
-        try {
-          client.disconnect();
-        } catch (e) {}
+        clients.forEach((c) => {
+          try {
+            c.disconnect();
+          } catch (e) {}
+        });
         return;
       }
-      signalClientRef.current = client;
-      const topics = signalTopics(code);
-      listen(client, topics.offer, handleOffer);
+      signalClientsRef.current = clients;
 
       signalTimeoutRef.current = setTimeout(() => {
         if (!offerHandled && activeRoomCodeRef.current === code) {
