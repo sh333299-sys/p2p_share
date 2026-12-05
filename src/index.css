@@ -784,3 +784,104 @@ body {
   font-size: 12px;
   text-align: center;
 }
+
+/* ===== Fast Wi-Fi (native LAN server) ===== */
+.lan-share-card {
+  text-align: left;
+}
+
+.lan-url-box {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 16px 0 8px;
+  padding: 10px 12px;
+  background-color: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  flex-wrap: wrap;
+}
+
+.lan-url {
+  flex: 1;
+  min-width: 180px;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  color: #93c5fd;
+  align-self: center;
+}
+
+.lan-progress {
+  margin-top: 18px;
+}
+
+.lan-progress-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  color: #cbd5e1;
+  margin-bottom: 6px;
+}
+
+.lan-speed {
+  color: #86efac;
+  font-weight: 700;
+}
+
+.lan-bar {
+  height: 8px;
+  width: 100%;
+  background-color: #1e293b;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.lan-bar > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #22c55e, #4ade80);
+  transition: width 0.3s ease;
+}
+
+.lan-bar-small {
+  height: 5px;
+  margin-top: 8px;
+}
+
+.lan-progress-percent {
+  text-align: right;
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 4px;
+}
+
+.lan-file-item .file-info {
+  width: 100%;
+}
+
+.lan-alt {
+  margin-top: 14px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.lan-alt summary {
+  cursor: pointer;
+}
+
+.lan-alt ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  word-break: break-all;
+}
+
+.lan-alt code {
+  color: #93c5fd;
+  font-size: 12px;
+}
+
+.lan-hint {
+  margin-top: 16px;
+  line-height: 1.5;
+}

@@ -4,6 +4,7 @@ import React, { useState, useRef, useEffect } from "react";
 import QRDisplay from "./components/QRDisplay";
 import QRScanner from "./components/QRScanner";
 import FilePicker from "./components/FilePicker";
+import LanShare from "./components/LanShare";
 import TransferProgress from "./components/TransferProgress";
 import {
   createPeerConnection,
@@ -27,6 +28,13 @@ import {
   sendFileViaRelay,
   startRelayReceiver
 } from "./utils/localRelay";
+import {
+  canUseLanMode,
+  pickFilesForLan,
+  startLanServer,
+  stopLanServer,
+  getLanServerStatus
+} from "./native/lanServer";
 
 const CURRENT_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
 const CURRENT_BUILD = typeof __BUILD_NUMBER__ !== "undefined" ? __BUILD_NUMBER__ : 0;
@@ -57,6 +65,12 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState("");
   const [useScanner, setUseScanner] = useState(false);
 
+  // Fast mode: a native HTTP server on the phone, downloaded by the other
+  // device's browser over plain TCP (bypasses the WebRTC throughput ceiling).
+  const [lanInfo, setLanInfo] = useState(null);
+  const [lanStatus, setLanStatus] = useState(null);
+  const [lanFiles, setLanFiles] = useState([]);
+
   const [currentTransfer, setCurrentTransfer] = useState(null);
   const [completedFiles, setCompletedFiles] = useState([]);
   const [isFinished, setIsFinished] = useState(false);
@@ -82,6 +96,8 @@ export default function App() {
   const filesRef = useRef([]);
   const relayActiveRef = useRef(false);
   const stopRelayRef = useRef(null);
+  const lanTimerRef = useRef(null);
+  const lanLastRef = useRef({ bytes: 0, time: 0 });
 
   const requestWakeLock = async () => {
     try {
@@ -215,6 +231,11 @@ export default function App() {
   useEffect(() => {
     checkForUpdates(false);
     return () => {
+      if (lanTimerRef.current) {
+        clearInterval(lanTimerRef.current);
+        lanTimerRef.current = null;
+      }
+      stopLanServer();
       releaseWakeLock();
       clearPolling();
       closeChannels();
@@ -223,6 +244,14 @@ export default function App() {
   }, []);
 
   const resetAll = () => {
+    if (lanTimerRef.current) {
+      clearInterval(lanTimerRef.current);
+      lanTimerRef.current = null;
+    }
+    stopLanServer();
+    setLanInfo(null);
+    setLanStatus(null);
+    setLanFiles([]);
     releaseWakeLock();
     clearPolling();
     closeChannels();
@@ -506,7 +535,82 @@ export default function App() {
   const startSenderFlow = () => {
     roleRef.current = "send";
     setRole("send");
-    setStep("pick_files");
+    // The native app gets a choice between the fast TCP server and WebRTC;
+    // the web build can only do WebRTC (a browser cannot listen on a port).
+    setStep(canUseLanMode() ? "choose_mode" : "pick_files");
+  };
+
+  // Fast mode: pick files with the native picker (which returns content://
+  // URIs), then serve them over TCP. This is the path that escapes the
+  // WebRTC/SCTP throughput ceiling and Android's mobile-data hotspot routing.
+  const startFastMode = async () => {
+    setStatusMessage("Select the files to share...");
+    setLinkFailed(false);
+    setLinkRoute(null);
+    setLinkInfo(null);
+
+    let picked;
+    try {
+      picked = await pickFilesForLan();
+    } catch (err) {
+      const message = String((err && err.message) || err || "");
+      if (/cancel/i.test(message)) {
+        setStatusMessage("");
+        return;
+      }
+      console.error("File picker failed:", err);
+      setStatusMessage(`Could not open the file picker: ${message}`);
+      return;
+    }
+    if (!picked || picked.length === 0) {
+      setStatusMessage("");
+      return;
+    }
+
+    if (lanTimerRef.current) {
+      clearInterval(lanTimerRef.current);
+      lanTimerRef.current = null;
+    }
+
+    setFiles(picked);
+    setLanFiles(picked);
+    filesRef.current = picked;
+    setStatusMessage("Starting fast Wi-Fi server...");
+
+    try {
+      const info = await startLanServer(picked);
+      if (!info || !info.url) {
+        setStatusMessage(
+          "No Wi-Fi address found. Join a Wi-Fi network or turn on the hotspot, then try again."
+        );
+        return;
+      }
+      setLanInfo(info);
+      setLanStatus({ ...info, speedMBps: 0 });
+      setStep("lan_share");
+      setStatusMessage("Fast mode ready — open the link on the other device.");
+
+      lanLastRef.current = { bytes: 0, time: Date.now() };
+      lanTimerRef.current = setInterval(async () => {
+        const status = await getLanServerStatus();
+        if (!status) return;
+        const now = Date.now();
+        const last = lanLastRef.current;
+        const seconds = (now - last.time) / 1000;
+        let speed = 0;
+        if (seconds >= 0.8) {
+          speed = (status.sentBytes - last.bytes) / (1024 * 1024) / seconds;
+          lanLastRef.current = { bytes: status.sentBytes, time: now };
+        }
+        setLanStatus((prev) => ({
+          ...status,
+          speedMBps: speed > 0 ? speed : ((prev && prev.speedMBps) || 0)
+        }));
+      }, 1000);
+    } catch (err) {
+      console.error("Fast mode failed:", err);
+      setStatusMessage(`Fast mode could not start: ${(err && err.message) || err}`);
+    }
   };
 
   const proceedToGenerateOffer = async () => {
@@ -1247,6 +1351,44 @@ export default function App() {
         )}
 
         {/* ================= SENDER VIEWS ================= */}
+        {/* Choose transfer mode (native app only) */}
+        {role === "send" && step === "choose_mode" && (
+          <div className="card">
+            <h2 className="card-title">How do you want to send?</h2>
+            <p className="card-subtitle">
+              Fast Wi-Fi streams over direct TCP and reaches full hotspot speed. Internet mode
+              uses WebRTC and works when the devices are on different networks.
+            </p>
+            <div className="action-cards" style={{ marginTop: "18px" }}>
+              <div className="action-card" onClick={startFastMode}>
+                <div className="card-avatar send-avatar">⚡</div>
+                <h3>Fast Wi-Fi</h3>
+                <p>20+ MB/s on 5 GHz. The other device just opens a link in its browser.</p>
+                <button type="button" className="btn btn-primary full-width">
+                  Choose Files
+                </button>
+              </div>
+              <div className="action-card" onClick={() => setStep("pick_files")}>
+                <div className="card-avatar receive-avatar">🌐</div>
+                <h3>Internet / WebRTC</h3>
+                <p>Works across different networks. Speed is limited by WebRTC.</p>
+                <button type="button" className="btn btn-secondary full-width">
+                  Continue
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {role === "send" && step === "lan_share" && (
+          <LanShare
+            info={lanInfo}
+            status={lanStatus}
+            files={lanFiles}
+            onStop={resetAll}
+          />
+        )}
+
         {role === "send" && step === "pick_files" && (
           <FilePicker
             files={files}

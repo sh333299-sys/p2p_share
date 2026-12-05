@@ -1,4 +1,58 @@
 import fs from "fs";
+import path from "path";
+
+// 0. Install the repo-local LAN server plugin. The android/ folder is generated
+// fresh in CI, so the Java source is kept in native/android and copied in here.
+const APP_ID = "com.shivam.p2pshare";
+const packagePath = APP_ID.replace(/\./g, "/");
+const javaDir = path.join("android/app/src/main/java", packagePath);
+fs.mkdirSync(javaDir, { recursive: true });
+fs.copyFileSync("native/android/LanServerPlugin.java", path.join(javaDir, "LanServerPlugin.java"));
+
+const mainActivityPath = path.join(javaDir, "MainActivity.java");
+let mainActivity = fs.readFileSync(mainActivityPath, "utf8");
+if (!mainActivity.includes("LanServerPlugin")) {
+  if (!mainActivity.includes("import android.os.Bundle;")) {
+    mainActivity = mainActivity.replace(
+      "import com.getcapacitor.BridgeActivity;",
+      "import android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;"
+    );
+  }
+
+  if (/public class MainActivity extends BridgeActivity\s*\{\s*\}/.test(mainActivity)) {
+    mainActivity = mainActivity.replace(
+      /public class MainActivity extends BridgeActivity\s*\{\s*\}/,
+      [
+        "public class MainActivity extends BridgeActivity {",
+        "    @Override",
+        "    protected void onCreate(Bundle savedInstanceState) {",
+        "        registerPlugin(LanServerPlugin.class);",
+        "        super.onCreate(savedInstanceState);",
+        "    }",
+        "}"
+      ].join("\n")
+    );
+  } else if (/protected void onCreate\(Bundle\s+\w+\)\s*\{/.test(mainActivity)) {
+    mainActivity = mainActivity.replace(
+      /(protected void onCreate\(Bundle\s+\w+\)\s*\{)/,
+      "$1\n        registerPlugin(LanServerPlugin.class);"
+    );
+  } else {
+    mainActivity = mainActivity.replace(
+      /public class MainActivity extends BridgeActivity\s*\{/,
+      [
+        "public class MainActivity extends BridgeActivity {",
+        "    @Override",
+        "    protected void onCreate(Bundle savedInstanceState) {",
+        "        registerPlugin(LanServerPlugin.class);",
+        "        super.onCreate(savedInstanceState);",
+        "    }",
+        ""
+      ].join("\n")
+    );
+  }
+  fs.writeFileSync(mainActivityPath, mainActivity);
+}
 
 // 1. Patch AndroidManifest.xml safely
 const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -9,7 +63,8 @@ const perms = [
   "android.permission.ACCESS_WIFI_STATE",
   "android.permission.CHANGE_WIFI_STATE",
   "android.permission.READ_EXTERNAL_STORAGE",
-  "android.permission.WRITE_EXTERNAL_STORAGE"
+  "android.permission.WRITE_EXTERNAL_STORAGE",
+  "android.permission.WAKE_LOCK"
 ];
 
 let additions = "";
