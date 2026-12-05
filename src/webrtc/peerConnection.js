@@ -336,12 +336,14 @@ export async function createOffer(peer) {
 }
 
 // RECEIVER: Sets offer, creates answer & waits for ICE candidates
+// The answer is sent over signaling (MQTT / QR), so it must stay small.
+// The sender adds subnet probes on its side after receiving it.
 export async function createAnswer(peer, offerSdp) {
   await peer.setRemoteDescription(offerSdp);
   const answer = await peer.createAnswer();
   await peer.setLocalDescription(answer);
   await waitForIceGathering(peer, 1800);
-  return augmentLocalDescription(peer, offerSdp);
+  return peer.localDescription;
 }
 
 // SENDER: Accepts answer from receiver
@@ -404,26 +406,6 @@ function augmentRemoteDescription(peer, remote) {
 
   const ports = [...new Set(remoteHosts.map((c) => c.port))].slice(0, 3);
   return { type: remote.type, sdp: withSubnetProbes(remote.sdp, subnet, ports, new Set([localIp])) };
-}
-
-// RECEIVER: advertises hotspot-interface probes for its own ICE ports, using the
-// subnet learned from the sender's offer.
-function augmentLocalDescription(peer, remoteOffer) {
-  const local = peer.localDescription;
-  if (!local || !local.sdp || !remoteOffer || !remoteOffer.sdp) return local;
-
-  const remoteIp = parseHostCandidates(remoteOffer.sdp)
-    .map((c) => c.address)
-    .find(isPrivateIpv4);
-  const localHosts = parseHostCandidates(local.sdp);
-  if (!remoteIp || localHosts.length === 0) return local;
-
-  const subnet = subnetOf(remoteIp);
-  if (localHosts.some((c) => isPrivateIpv4(c.address) && subnetOf(c.address) === subnet)) return local;
-
-  const ports = [...new Set(localHosts.map((c) => c.port))].slice(0, 3);
-  const ownPrivate = new Set(localHosts.map((c) => c.address).filter(isPrivateIpv4));
-  return { type: local.type, sdp: withSubnetProbes(local.sdp, subnet, ports, ownPrivate) };
 }
 
 function waitForIceGathering(peer, timeoutMs = 800) {

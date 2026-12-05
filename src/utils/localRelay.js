@@ -7,7 +7,12 @@ export async function isLocalRelayAvailable(code) {
   if (!code) return false;
   try {
     const res = await fetch(`/api/room/${code}/relay/meta`);
-    return res.ok;
+    if (!res.ok) return false;
+    // A static host (Vercel/GitHub Pages) answers unknown paths with its SPA
+    // index.html, which also has status 200. Only trust a real relay server:
+    // the dev/preview endpoint returns JSON shaped like { current: ... }.
+    const data = await res.json().catch(() => null);
+    return Boolean(data && typeof data === "object" && "current" in data);
   } catch (e) {
     return false;
   }

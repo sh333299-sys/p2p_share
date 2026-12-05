@@ -19,6 +19,7 @@ import {
   getConnectionRoute
 } from "./webrtc/peerConnection";
 import { compressData, decompressData } from "./utils/compression";
+import { connectSignalBroker, signalTopics, listen, publish } from "./utils/signaling";
 import {
   isLocalRelayAvailable,
   sendFileViaRelay,
@@ -65,7 +66,9 @@ export default function App() {
   const peerRef = useRef(null);
   const channelRef = useRef(null);
   const pollTimerRef = useRef(null);
-  const eventSourceRef = useRef(null);
+  const signalClientRef = useRef(null);
+  const signalTimerRef = useRef(null);
+  const signalTimeoutRef = useRef(null);
   const linkWatchdogRef = useRef(null);
   const cancelTransferRef = useRef(false);
   const wakeLockRef = useRef(null);
@@ -98,11 +101,19 @@ export default function App() {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (eventSourceRef.current) {
+    if (signalTimerRef.current) {
+      clearInterval(signalTimerRef.current);
+      signalTimerRef.current = null;
+    }
+    if (signalTimeoutRef.current) {
+      clearTimeout(signalTimeoutRef.current);
+      signalTimeoutRef.current = null;
+    }
+    if (signalClientRef.current) {
       try {
-        eventSourceRef.current.close();
+        signalClientRef.current.disconnect();
       } catch (e) {}
-      eventSourceRef.current = null;
+      signalClientRef.current = null;
     }
     if (linkWatchdogRef.current) {
       clearTimeout(linkWatchdogRef.current);
@@ -326,23 +337,35 @@ export default function App() {
       const switched = await tryLocalRelayFallback();
       if (switched) return;
 
-      const localIpOk = peerRef.current && hasRealLocalIp(peerRef.current.localDescription);
-      setLinkFailed(!localIpOk);
-      setStatusMessage(
-        localIpOk
-          ? TURN_AVAILABLE
-            ? "Couldn't reach the other device. Connect both devices to the same Wi-Fi, or make sure both are online so the relay can connect them."
-            : "Couldn't reach the other device. Connect both devices to the same Wi-Fi network and try again."
-          : "This browser is hiding its Wi-Fi address. Tap 'Unlock Local Wi-Fi' below, then try again."
-      );
+      setLinkFailed(true);
+      if (roleRef.current === "receive") {
+        setStatusMessage(
+          TURN_AVAILABLE
+            ? "Couldn't reach the sender. Keep both devices on the same Wi-Fi/Hotspot, or stay online for the relay, then tap Retry."
+            : "Couldn't reach the sender. Keep both devices on the same Wi-Fi/Hotspot, then tap Retry or use the QR code."
+        );
+      } else {
+        setStatusMessage(
+          TURN_AVAILABLE
+            ? "Couldn't reach the receiver. Keep both devices on the same Wi-Fi/Hotspot, or stay online for the relay, then tap Retry."
+            : "Couldn't reach the receiver. Keep both devices on the same Wi-Fi/Hotspot, then tap Retry."
+        );
+      }
     } else if (state === "disconnected" && isConnectedRef.current) {
       setStatusMessage("Peer disconnected.");
     }
   };
 
-  const handleUnlockAndRetry = async () => {
-    setStatusMessage("Requesting permission to unlock local Wi-Fi IP...");
-    const granted = await unlockLocalIpPermission();
+  const handleRetryConnection = async () => {
+    // A desktop browser can hide this device's Wi-Fi address behind an mDNS
+    // name until camera permission is granted. Only the sender needs its real
+    // address (to know which subnet to probe on the phone's hotspot), and the
+    // installed app always exposes it — so never prompt inside the app.
+    const shouldUnlock =
+      !IS_NATIVE_APP &&
+      roleRef.current === "send" &&
+      !(peerRef.current && hasRealLocalIp(peerRef.current.localDescription));
+
     clearPolling();
     closeChannels();
     if (peerRef.current) {
@@ -351,20 +374,27 @@ export default function App() {
       } catch (e) {}
       peerRef.current = null;
     }
+    isConnectedRef.current = false;
+    setIsConnected(false);
+    setIsJoining(false);
     setLinkFailed(false);
+    setLinkRoute(null);
 
-    if (!granted) {
-      setStatusMessage(
-        "Permission denied. Please allow Camera access in browser/app settings, or set Windows Wi-Fi to Private."
-      );
-      return;
+    if (shouldUnlock) {
+      setStatusMessage("Unlocking local Wi-Fi address…");
+      await unlockLocalIpPermission();
     }
 
-    if (role === "send") {
-      proceedToGenerateOffer();
-    } else if (role === "receive") {
-      setStep("enter_code");
-      setStatusMessage("Local Wi-Fi IP unlocked! Enter the sender's new 4-digit code to connect.");
+    if (roleRef.current === "send") {
+      await proceedToGenerateOffer();
+    } else if (roleRef.current === "receive") {
+      const code = (activeRoomCodeRef.current || inputCode || "").trim();
+      if (code.length === 4) {
+        await connectWithCode(code);
+      } else {
+        setStep("enter_code");
+        setStatusMessage("Enter the sender's 4-digit code to try again.");
+      }
     }
   };
 
@@ -379,8 +409,11 @@ export default function App() {
     if (files.length === 0) return;
     filesRef.current = files;
     roleRef.current = "send";
+    clearPolling();
     setStep("show_code");
     setStatusMessage("Generating 4-digit code...");
+    setLinkFailed(false);
+    setLinkRoute(null);
 
     try {
       const peer = createPeerConnection(handlePeerStateChange);
@@ -414,112 +447,102 @@ export default function App() {
 
       // Generate 4-digit code immediately so UI is instant
       const code = Math.floor(1000 + Math.random() * 9000).toString();
+      // Session id lets us ignore stale offers/answers left in the public topic
+      // by an earlier pairing that happened to use the same 4-digit code.
+      const session = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
       activeRoomCodeRef.current = code;
       setRoomCode(code);
       setStatusMessage(`Pairing Code: ${code} — Waiting for receiver...`);
 
-      // Broadcast offer to local signaling server (if running npm run dev/preview)
+      // Keep the dev/preview server working when it is present (handy for
+      // offline testing); ignore failures on a static host.
       fetch("/api/room/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, offer })
+        body: JSON.stringify({ code, offer: compressed })
       }).catch(() => {});
 
-      // Broadcast offer to public pub-sub fallback (works across APK & Vercel)
-      fetch(`https://ntfy.sh/p2p_share_${code}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "OFFER", offer })
-      }).catch(() => {});
-
-      startPollingForAnswer(code);
+      startAnswerListener(code, compressed, session);
     } catch (err) {
       console.error("Offer generation failed:", err);
-      setStatusMessage("Failed to initialize connection.");
+      setLinkFailed(true);
+      setStatusMessage("Couldn't start pairing. Tap Retry to try again.");
     }
   };
 
-  const startPollingForAnswer = (code) => {
+  const startAnswerListener = async (code, encodedOffer, session) => {
     clearPolling();
     let answerHandled = false;
 
-    const processAnswer = async (answer) => {
-      if (answerHandled || !peerRef.current || !answer) return;
+    const processAnswer = async (encodedAnswer) => {
+      if (answerHandled || !peerRef.current || !encodedAnswer) return;
       answerHandled = true;
       clearPolling();
       try {
-        setStatusMessage("Receiver found! Establishing direct Wi-Fi link...");
+        const answer = await decompressData(encodedAnswer);
+        setStatusMessage("Receiver found! Establishing direct link...");
         await acceptAnswer(peerRef.current, answer);
 
         linkWatchdogRef.current = setTimeout(() => {
           if (!isConnectedRef.current) {
             setStatusMessage(
-              "Still connecting... Make sure both devices are on the same Wi-Fi or Mobile Hotspot."
+              "Still connecting… Keep both devices on the same Wi-Fi/Hotspot, then tap Retry if it doesn't start."
             );
+            setLinkFailed(true);
           }
-        }, 10000);
+        }, 12000);
       } catch (err) {
         console.error("acceptAnswer failed:", err);
         answerHandled = false;
-        setStatusMessage("Handshake error. Please cancel and try again.");
+        setStatusMessage("Handshake error. Tap Retry to try again.");
+        setLinkFailed(true);
       }
     };
 
-    // 1. Live SSE stream via ntfy.sh (instant when online)
     try {
-      if (typeof EventSource !== "undefined") {
-        const es = new EventSource(`https://ntfy.sh/p2p_share_${code}/json?since=all`);
-        eventSourceRef.current = es;
-        es.onmessage = (e) => {
-          try {
-            const data = JSON.parse(e.data);
-            if (!data.message) return;
-            const payload = JSON.parse(data.message);
-            if (payload.type === "ANSWER" && payload.answer) {
-              processAnswer(payload.answer);
-            }
-          } catch (err) {}
-        };
+      const client = await connectSignalBroker();
+      if (activeRoomCodeRef.current !== code) {
+        try {
+          client.disconnect();
+        } catch (e) {}
+        return;
       }
-    } catch (e) {}
+      signalClientRef.current = client;
+      const topics = signalTopics(code);
 
-    // 2. Active polling fallback (local server + ntfy.sh poll) so dropped SSE never stalls
-    pollTimerRef.current = setInterval(async () => {
-      if (answerHandled) return;
+      listen(client, topics.answer, async (raw) => {
+        try {
+          const payload = JSON.parse(raw);
+          if (!payload || payload.type !== "ANSWER" || !payload.answer) return;
+          if (payload.session && payload.session !== session) return;
+          await processAnswer(payload.answer);
+        } catch (e) {}
+      });
 
-      // Check local Vite server
-      try {
-        const res = await fetch(`/api/room/${code}`);
-        if (res.ok) {
-          const room = await res.json();
-          if (room.answer) {
-            await processAnswer(room.answer);
-            return;
-          }
+      const sendOffer = () => {
+        if (answerHandled || !signalClientRef.current) return;
+        publish(client, topics.offer, { type: "OFFER", offer: encodedOffer, session });
+      };
+
+      // Re-publish until the receiver appears: MQTT has no per-IP message
+      // quota, and this makes pairing work even if the receiver joins late.
+      sendOffer();
+      signalTimerRef.current = setInterval(sendOffer, 3000);
+
+      signalTimeoutRef.current = setTimeout(() => {
+        if (!isConnectedRef.current && !answerHandled) {
+          clearPolling();
+          setLinkFailed(true);
+          setStatusMessage(
+            "No receiver connected. Check the code was entered correctly, or use the QR code."
+          );
         }
-      } catch (e) {}
-
-      // Check ntfy.sh poll
-      try {
-        const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1&since=all`);
-        if (pubRes.ok) {
-          const rawText = await pubRes.text();
-          const lines = rawText.trim().split("\n");
-          for (let i = lines.length - 1; i >= 0; i--) {
-            if (!lines[i]) continue;
-            try {
-              const item = JSON.parse(lines[i]);
-              if (!item.message) continue;
-              const payload = JSON.parse(item.message);
-              if (payload.type === "ANSWER" && payload.answer) {
-                await processAnswer(payload.answer);
-                return;
-              }
-            } catch (e) {}
-          }
-        }
-      } catch (e) {}
-    }, 1000);
+      }, 10 * 60 * 1000);
+    } catch (err) {
+      console.error("Signaling connect failed:", err);
+      setLinkFailed(true);
+      setStatusMessage("Pairing server unavailable. Use the QR code below, or tap Retry.");
+    }
   };
 
   const handleAnswerScanned = async (scannedCode) => {
@@ -575,102 +598,139 @@ export default function App() {
     setStatusMessage("Enter the 4-digit code shown on the sender's screen");
   };
 
-  const handleConnectWithCode = async (e) => {
+  const handleConnectWithCode = (e) => {
     e.preventDefault();
-    const code = inputCode.trim();
+    connectWithCode(inputCode.trim());
+  };
+
+  const connectWithCode = async (code) => {
     if (code.length !== 4 || isJoining) return;
+
+    clearPolling();
+    closeChannels();
+    if (peerRef.current) {
+      try {
+        peerRef.current.close();
+      } catch (e) {}
+      peerRef.current = null;
+    }
+    isConnectedRef.current = false;
+    setIsConnected(false);
+    setLinkRoute(null);
+    setLinkFailed(false);
 
     activeRoomCodeRef.current = code;
     roleRef.current = "receive";
     setIsJoining(true);
-    try {
-      setStatusMessage(`Looking up room ${code}...`);
-      let offer = null;
 
-      // 1. Try local server first (works offline on laptop Vite server)
+    let offerHandled = false;
+    let encodedAnswer = null;
+    let offerSession = null;
+
+    const finishJoin = () => setIsJoining(false);
+
+    const handleOffer = async (raw) => {
+      if (offerHandled || activeRoomCodeRef.current !== code) return;
+      let payload;
       try {
-        const controller = new AbortController();
-        const t = setTimeout(() => controller.abort(), 1800);
-        const res = await fetch(`/api/room/${code}`, { signal: controller.signal });
-        clearTimeout(t);
-        if (res.ok) {
-          const room = await res.json();
-          if (room.offer) offer = room.offer;
-        }
-      } catch (e) {}
+        payload = JSON.parse(raw);
+      } catch (e) {
+        return;
+      }
+      if (!payload || payload.type !== "OFFER" || !payload.offer) return;
+      offerHandled = true;
+      offerSession = payload.session || null;
 
-      // 2. Fallback to public signaling (works in APK, Vercel, and across networks)
-      if (!offer) {
-        try {
-          const controller = new AbortController();
-          const t = setTimeout(() => controller.abort(), 5000);
-          const pubRes = await fetch(`https://ntfy.sh/p2p_share_${code}/json?poll=1&since=all`, {
-            signal: controller.signal
-          });
-          clearTimeout(t);
-          if (pubRes.ok) {
-            const rawText = await pubRes.text();
-            const lines = rawText.trim().split("\n");
-            for (let i = lines.length - 1; i >= 0; i--) {
-              if (!lines[i]) continue;
-              try {
-                const item = JSON.parse(lines[i]);
-                if (!item.message) continue;
-                const payload = JSON.parse(item.message);
-                if (payload.type === "OFFER" && payload.offer) {
-                  offer = payload.offer;
-                  break;
-                }
-              } catch (e) {}
+      if (signalTimeoutRef.current) {
+        clearTimeout(signalTimeoutRef.current);
+        signalTimeoutRef.current = null;
+      }
+
+      try {
+        const offer = await decompressData(payload.offer);
+        if (activeRoomCodeRef.current !== code) return;
+
+        setStatusMessage("Generating connection answer...");
+        await setupReceiverPeer(offer, async (answer) => {
+          encodedAnswer = await compressData(answer);
+          setStatusMessage("Answer sent! Establishing direct link...");
+          linkWatchdogRef.current = setTimeout(() => {
+            if (!isConnectedRef.current) {
+              setStatusMessage(
+                "Still connecting… Keep both devices on the same Wi-Fi/Hotspot, then tap Retry or use the QR code."
+              );
+              setLinkFailed(true);
             }
-          }
-        } catch (e) {}
-      }
+          }, 12000);
+        });
 
-      if (!offer) {
-        throw new Error("Room code not found or offline");
-      }
+        const topics = signalTopics(code);
+        const sendAnswer = () => {
+          if (!encodedAnswer || !signalClientRef.current || isConnectedRef.current) return;
+          publish(signalClientRef.current, topics.answer, {
+            type: "ANSWER",
+            answer: encodedAnswer,
+            session: offerSession
+          });
+        };
+        sendAnswer();
+        signalTimerRef.current = setInterval(sendAnswer, 2000);
 
-      setStatusMessage("Generating connection answer...");
-      await setupReceiverPeer(offer, async (answer) => {
-        const results = await Promise.allSettled([
-          fetch(`/api/room/${code}/answer`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ answer })
-          }),
-          fetch(`https://ntfy.sh/p2p_share_${code}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type: "ANSWER", answer })
-          })
-        ]);
-
-        const anyOk = results.some((r) => r.status === "fulfilled" && r.value && r.value.ok);
-        if (!anyOk) {
-          throw new Error("Could not deliver answer to sender");
-        }
-
-        setStatusMessage("Answer sent! Establishing direct Wi-Fi link...");
-        linkWatchdogRef.current = setTimeout(() => {
+        signalTimeoutRef.current = setTimeout(() => {
           if (!isConnectedRef.current) {
+            clearPolling();
+            setLinkFailed(true);
             setStatusMessage(
-              "Still connecting... Make sure both devices are on the same Wi-Fi/Hotspot (or use QR Code below)."
+              "Couldn't connect. Keep both devices on the same Wi-Fi/Hotspot, then tap Retry or use the QR code."
             );
           }
-        }, 10000);
-      });
+        }, 90000);
+        finishJoin();
+      } catch (err) {
+        console.error("Answer generation failed:", err);
+        setLinkFailed(true);
+        setStatusMessage("Couldn't prepare the connection. Tap Retry, or use the QR code below.");
+        finishJoin();
+      }
+    };
+
+    try {
+      setStatusMessage(`Looking up room ${code}...`);
+      const client = await connectSignalBroker();
+      if (activeRoomCodeRef.current !== code) {
+        try {
+          client.disconnect();
+        } catch (e) {}
+        return;
+      }
+      signalClientRef.current = client;
+      const topics = signalTopics(code);
+      listen(client, topics.offer, handleOffer);
+
+      signalTimeoutRef.current = setTimeout(() => {
+        if (!offerHandled && activeRoomCodeRef.current === code) {
+          clearPolling();
+          setLinkFailed(true);
+          setStatusMessage(
+            `Code ${code} was not found. Check the sender's screen, or use the QR code below.`
+          );
+          finishJoin();
+        }
+      }, 20000);
     } catch (err) {
-      console.error("Join room failed:", err);
-      setStatusMessage(
-        "Could not connect with 4-digit code. Check the code, or scan QR Code below when offline."
-      );
-    } finally {
-      setIsJoining(false);
+      console.error("Signaling connect failed:", err);
+      setLinkFailed(true);
+      setStatusMessage("Pairing server unavailable. Tap Retry, or use the QR code below.");
+      finishJoin();
     }
   };
 
   const setupReceiverPeer = async (offerSdp, onAnswerReady) => {
+    if (peerRef.current) {
+      try {
+        peerRef.current.close();
+      } catch (e) {}
+    }
     const peer = createPeerConnection(handlePeerStateChange);
     peerRef.current = peer;
 
@@ -855,9 +915,9 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={handleUnlockAndRetry}
+                onClick={handleRetryConnection}
               >
-                🔓 Unlock Local Wi-Fi & Retry
+                🔄 Retry
               </button>
             )}
           </div>
