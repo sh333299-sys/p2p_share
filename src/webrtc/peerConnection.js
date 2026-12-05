@@ -12,7 +12,7 @@ const CHUNK_SIZE = 240 * 1024;
 const BUFFER_HIGH = 1024 * 1024;
 const BUFFER_LOW = 512 * 1024;
 const NUM_CHANNELS = 4; // default lanes for the single-connection (QR) path
-const PREFETCH_CHUNKS = 4; // disk reads kept in flight ahead of the network
+const PREFETCH_CHUNKS = 8; // disk reads kept in flight ahead of the network
 const MAX_PENDING_OPFS_WRITES = 24; // cap receiver disk-write backlog
 
 // Every RTCPeerConnection owns one SCTP association and therefore one
@@ -20,8 +20,28 @@ const MAX_PENDING_OPFS_WRITES = 24; // cap receiver disk-write backlog
 // caps a single association at roughly 40-50 Mbps regardless of the link, which
 // is exactly the "5-6 MB/s on 5 GHz" ceiling. Opening several independent
 // connections gives each stripe its own window, multiplying the aggregate.
-export const PARALLEL_CONNECTIONS = 3;
+// Four associations put the target ~20 MB/s within reach (4 x ~40 Mbps); the
+// sender round-robins chunks across them so none sit idle.
+export const PARALLEL_CONNECTIONS = 4;
 export const CHANNELS_PER_CONNECTION = 2;
+
+// Yield to the event loop without a timer. Background tabs throttle setTimeout
+// to >=1 s, so using it between chunks/files stalled throughput whenever the
+// user switched tabs. MessageChannel tasks are not timer-throttled.
+function nextTask() {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel === "undefined") {
+      resolve();
+      return;
+    }
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(0);
+  });
+}
 
 // --- ICE configuration -------------------------------------------------------
 // STUN lets peers discover their public address. TURN is the only way to connect
@@ -647,18 +667,33 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   };
   controlChannel.send(JSON.stringify(meta));
 
-  // Yield briefly so FILE_START arrives ahead of parallel chunks
-  await new Promise((r) => setTimeout(r, 15));
+  // Let the FILE_START control frame hit the wire before the chunk flood. A
+  // MessageChannel task is not throttled in background tabs the way setTimeout
+  // is; the receiver also buffers chunks that arrive early, so one macrotask of
+  // yielding is enough.
+  await nextTask();
 
   let sentBytes = 0;
   let lastTime = Date.now();
   let lastBytes = 0;
   let lastSpeedMBps = 0;
 
-  // Pick the lane with the least queued data.
+  // Round-robin across every lane, skipping any that are above the high-water
+  // mark. Chrome hands send()'d bytes to SCTP almost immediately, so
+  // `bufferedAmount` frequently reads ~0 on every lane. Picking the "least
+  // buffered" lane therefore kept returning lane 0, and every chunk ran over a
+  // single SCTP association — the ~40-50 Mbps / 5 MB/s ceiling. Rotating the
+  // cursor guarantees each association is fed even when bufferedAmount is 0.
+  let laneCursor = 0;
   const pickLane = () => {
     const open = openChannels();
     if (open.length === 0) throw new Error("DataChannel closed during transfer");
+    for (let i = 0; i < open.length; i++) {
+      const lane = open[laneCursor % open.length];
+      laneCursor = (laneCursor + 1) % open.length;
+      if (lane.bufferedAmount <= BUFFER_HIGH) return lane;
+    }
+    // Every lane is backed up: return the least queued so the caller can drain.
     let best = open[0];
     for (let i = 1; i < open.length; i++) {
       if (open[i].bufferedAmount < best.bufferedAmount) best = open[i];
