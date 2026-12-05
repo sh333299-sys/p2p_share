@@ -341,12 +341,89 @@ export async function createAnswer(peer, offerSdp) {
   const answer = await peer.createAnswer();
   await peer.setLocalDescription(answer);
   await waitForIceGathering(peer, 1800);
-  return peer.localDescription;
+  return augmentLocalDescription(peer, offerSdp);
 }
 
 // SENDER: Accepts answer from receiver
 export async function acceptAnswer(peer, answerSdp) {
-  await peer.setRemoteDescription(answerSdp);
+  await peer.setRemoteDescription(augmentRemoteDescription(peer, answerSdp));
+}
+
+// --- Hotspot address discovery ----------------------------------------------
+// When a phone is the Wi-Fi hotspot, Android binds the WebView's WebRTC sockets
+// to the cellular network, so the phone advertises its carrier address instead
+// of its hotspot address (10.x / 192.168.x). The laptop can never reach that.
+// Fix without any relay: probe the local /24 on the peer's ICE port, so the
+// real hotspot interface answers. Only used when no candidate is already on
+// the same subnet, so normal router Wi-Fi is untouched.
+const PRIVATE_IP_RE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+const isPrivateIpv4 = (addr) => /^\d{1,3}(\.\d{1,3}){3}$/.test(addr) && PRIVATE_IP_RE.test(addr);
+const subnetOf = (ip) => ip.split(".").slice(0, 3).join(".");
+
+function parseHostCandidates(sdp) {
+  const lines = sdp.match(/^a=candidate:.*$/gm) || [];
+  return lines
+    .map((line) => {
+      const m = line.match(/^a=candidate:(\S+) (\d+) (udp|tcp) (\d+) (\S+) (\d+) typ (\w+)/);
+      if (!m || m[7] !== "host") return null;
+      return { component: m[2], proto: m[3], priority: Number(m[4]), address: m[5], port: m[6] };
+    })
+    .filter(Boolean);
+}
+
+function withSubnetProbes(sdp, subnet, ports, skipAddresses) {
+  const probes = [];
+  for (const port of ports) {
+    for (let i = 1; i <= 254; i++) {
+      const ip = `${subnet}.${i}`;
+      if (skipAddresses.has(ip)) continue;
+      probes.push(`a=candidate:probe${i}-${port} 1 udp 2113937151 ${ip} ${port} typ host generation 0`);
+    }
+  }
+  if (probes.length === 0) return sdp;
+
+  const block = probes.join("\r\n") + "\r\n";
+  if (sdp.includes("a=end-of-candidates")) {
+    return sdp.replace("a=end-of-candidates", block + "a=end-of-candidates");
+  }
+  return sdp.replace(/\s*$/, "\r\n") + block;
+}
+
+function augmentRemoteDescription(peer, remote) {
+  if (!remote || !remote.sdp || !peer.localDescription) return remote;
+
+  const localIp = parseHostCandidates(peer.localDescription.sdp)
+    .map((c) => c.address)
+    .find(isPrivateIpv4);
+  if (!localIp) return remote;
+
+  const subnet = subnetOf(localIp);
+  const remoteHosts = parseHostCandidates(remote.sdp);
+  if (remoteHosts.length === 0) return remote;
+  if (remoteHosts.some((c) => isPrivateIpv4(c.address) && subnetOf(c.address) === subnet)) return remote;
+
+  const ports = [...new Set(remoteHosts.map((c) => c.port))].slice(0, 3);
+  return { type: remote.type, sdp: withSubnetProbes(remote.sdp, subnet, ports, new Set([localIp])) };
+}
+
+// RECEIVER: advertises hotspot-interface probes for its own ICE ports, using the
+// subnet learned from the sender's offer.
+function augmentLocalDescription(peer, remoteOffer) {
+  const local = peer.localDescription;
+  if (!local || !local.sdp || !remoteOffer || !remoteOffer.sdp) return local;
+
+  const remoteIp = parseHostCandidates(remoteOffer.sdp)
+    .map((c) => c.address)
+    .find(isPrivateIpv4);
+  const localHosts = parseHostCandidates(local.sdp);
+  if (!remoteIp || localHosts.length === 0) return local;
+
+  const subnet = subnetOf(remoteIp);
+  if (localHosts.some((c) => isPrivateIpv4(c.address) && subnetOf(c.address) === subnet)) return local;
+
+  const ports = [...new Set(localHosts.map((c) => c.port))].slice(0, 3);
+  const ownPrivate = new Set(localHosts.map((c) => c.address).filter(isPrivateIpv4));
+  return { type: local.type, sdp: withSubnetProbes(local.sdp, subnet, ports, ownPrivate) };
 }
 
 function waitForIceGathering(peer, timeoutMs = 800) {
