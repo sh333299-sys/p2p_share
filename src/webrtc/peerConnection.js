@@ -159,10 +159,29 @@ export function createReceiver(callbacks = {}) {
     lastBytes: 0,
     openCount: 0,
     openFired: false,
+    lastProgressSentAt: 0,
     channels: []
   };
 
-  async function processChunkBuffer(buffer) {
+  function sendProgress(file, channel) {
+    if (!file) return;
+    const target =
+      channel && channel.readyState === "open"
+        ? channel
+        : state.channels.find((c) => c && c.readyState === "open");
+    if (!target) return;
+    try {
+      target.send(
+        JSON.stringify({
+          type: "PROGRESS",
+          id: file.id,
+          receivedBytes: file.receivedBytes
+        })
+      );
+    } catch (e) {}
+  }
+
+  async function processChunkBuffer(buffer, channel) {
     const file = state.activeFile;
     if (!file || buffer.byteLength < 4) return;
 
@@ -221,6 +240,17 @@ export function createReceiver(callbacks = {}) {
             eta
           });
         }
+      }
+
+      // Mirror real delivery progress back to the sender ~4 times/sec. Without
+      // this the sender could only count bytes it had queued into SCTP and
+      // would show 100% (and "done") while the receiver was still catching up.
+      if (
+        now - state.lastProgressSentAt >= 250 ||
+        file.receivedChunksCount >= file.totalChunks
+      ) {
+        state.lastProgressSentAt = now;
+        sendProgress(file, channel);
       }
 
       if (file.receivedChunksCount >= file.totalChunks) {
@@ -289,6 +319,7 @@ export function createReceiver(callbacks = {}) {
 
               state.lastTime = Date.now();
               state.lastBytes = 0;
+              state.lastProgressSentAt = 0;
               if (callbacks.onFileStart) callbacks.onFileStart(state.activeFile);
 
               // Handle zero-byte files cleanly
@@ -301,8 +332,8 @@ export function createReceiver(callbacks = {}) {
               if (state.pendingChunks.length > 0) {
                 const buffered = state.pendingChunks;
                 state.pendingChunks = [];
-                for (const buf of buffered) {
-                  await processChunkBuffer(buf);
+                for (const item of buffered) {
+                  await processChunkBuffer(item.data, item.channel);
                 }
               }
             } else if (msg.type === "FILE_END" && state.activeFile) {
@@ -311,6 +342,10 @@ export function createReceiver(callbacks = {}) {
               } else {
                 state.activeFile.endSignaled = true;
               }
+            } else if (msg.type === "TRANSFER_DONE") {
+              // Sent by the sender after the last file is acknowledged, so the
+              // receiving screen can show a real "Complete" state too.
+              if (callbacks.onAllDone) callbacks.onAllDone();
             }
           } catch (e) {
             console.error("Error parsing control message:", e);
@@ -321,10 +356,10 @@ export function createReceiver(callbacks = {}) {
         // 2. Handle Binary Data Chunks with 4-byte chunk index prefix
         if (event.data instanceof ArrayBuffer) {
           if (!state.activeFile) {
-            state.pendingChunks.push(event.data);
+            state.pendingChunks.push({ data: event.data, channel });
             return;
           }
-          await processChunkBuffer(event.data);
+          await processChunkBuffer(event.data, channel);
         }
       };
     };
@@ -373,7 +408,15 @@ export function createReceiver(callbacks = {}) {
     for (const ch of state.channels) {
       if (ch && ch.readyState === "open") {
         try {
-          ch.send(JSON.stringify({ type: "FILE_DONE", id: finishedId }));
+          ch.send(
+            JSON.stringify({
+              type: "FILE_DONE",
+              id: finishedId,
+              receivedBytes: file.receivedBytes,
+              chunks: file.receivedChunksCount,
+              totalChunks: file.totalChunks
+            })
+          );
         } catch (e) {}
       }
     }
@@ -534,6 +577,17 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
   const fileId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
+  // The sender's own byte counter only measures what was queued into SCTP, and
+  // SCTP can buffer several MB ahead of the wire. Displaying that made the
+  // sending screen race to 100% while the phone was still receiving. The
+  // receiver now mirrors its real delivered-byte count back via PROGRESS; the
+  // sender displays that instead. `progressSink` is assigned below, once the
+  // update function exists.
+  let ackedBytes = 0;
+  let gotFirstAck = false;
+  let progressSink = null;
+  const startedAt = Date.now();
+
   // Register the FILE_DONE listener before anything is sent. A zero-byte file
   // is acknowledged immediately after FILE_START, which is earlier than the
   // 15 ms metadata delay below, so attaching the listener at the end of the
@@ -544,7 +598,30 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
       if (typeof event.data !== "string") return;
       try {
         const msg = JSON.parse(event.data);
-        if (msg && msg.type === "FILE_DONE" && msg.id === fileId) finish();
+        if (!msg || msg.id !== fileId) return;
+
+        if (msg.type === "PROGRESS" && typeof msg.receivedBytes === "number") {
+          gotFirstAck = true;
+          if (msg.receivedBytes > ackedBytes) {
+            ackedBytes = Math.min(msg.receivedBytes, file.size);
+            if (progressSink) progressSink(ackedBytes);
+          }
+        } else if (msg.type === "FILE_DONE") {
+          gotFirstAck = true;
+          if (typeof msg.receivedBytes === "number") {
+            ackedBytes = Math.min(msg.receivedBytes, file.size);
+            if (msg.receivedBytes < file.size) {
+              console.warn(
+                `Receiver acknowledged only ${msg.receivedBytes}/${file.size} bytes for ${file.name}`
+              );
+            }
+          } else {
+            // Older receiver: it only sends the id, so assume success.
+            ackedBytes = file.size;
+          }
+          if (progressSink) progressSink(ackedBytes);
+          finish();
+        }
       } catch (e) {}
     };
     const finish = () => {
@@ -612,6 +689,13 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
 
   const updateProgress = (bytes) => {
     const now = Date.now();
+    // Never report a negative speed when switching from the queued-bytes
+    // fallback to the receiver's (smaller) delivered-byte count.
+    if (bytes < lastBytes) {
+      lastBytes = bytes;
+      lastTime = now;
+      lastSpeedMBps = 0;
+    }
     const deltaSec = (now - lastTime) / 1000;
     if (deltaSec >= 0.4) {
       lastSpeedMBps = (bytes - lastBytes) / (1024 * 1024) / deltaSec;
@@ -639,6 +723,8 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
       }
     }
   };
+
+  progressSink = updateProgress;
 
   // 2. Fixed-size disk reads with a small look-ahead, sent in order.
   const reads = [];
@@ -671,7 +757,9 @@ export async function sendFile(channels, file, onProgress, isCancelled = () => f
     lane.send(packet.buffer);
 
     sentBytes += buf.byteLength;
-    updateProgress(sentBytes);
+    // Fallback only: if the receiver does not report delivery progress (an
+    // older build), show queued bytes rather than staying at 0%.
+    if (!gotFirstAck && Date.now() - startedAt > 2000) updateProgress(sentBytes);
   }
 
   // 3. Send finish control packet, then wait for the receiver to confirm the

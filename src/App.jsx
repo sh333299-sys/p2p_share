@@ -344,14 +344,34 @@ export default function App() {
         : [];
 
     // Report the first stripe that actually has a selected candidate pair.
+    let info = null;
     for (const peer of peers) {
-      const info = await getConnectionDetails(peer);
-      if (!info) continue;
-      console.log("Connection path:", info);
-      setLinkInfo(info);
-      setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
-      return;
+      info = await getConnectionDetails(peer);
+      if (info) break;
     }
+    if (!info) return;
+
+    // How many stripes and lanes are really carrying data. If this shows
+    // fewer than 3 connections, the extra SCTP windows are not in play yet.
+    const connectedPeers = peers.filter(
+      (p) => p.connectionState === "connected" || p.iceConnectionState === "connected"
+    ).length;
+    const laneCount = (
+      channelRef.current && Array.isArray(channelRef.current) ? channelRef.current : []
+    ).filter((c) => c && c.readyState === "open").length;
+
+    const enriched = { ...info, stripeCount: peers.length, connectedPeers, laneCount };
+    console.log("Connection path:", enriched);
+    setLinkInfo(enriched);
+    setLinkRoute(info.relayed ? "relay" : info.viaInternet ? "internet" : "direct");
+  };
+
+  // ICE finishes at different times per stripe; refresh the badge soon after
+  // the first channel opens and again once the slower stripes have settled.
+  const scheduleRouteRefresh = () => {
+    describeRoute();
+    setTimeout(describeRoute, 2500);
+    setTimeout(describeRoute, 6000);
   };
 
   const handlePeerStateChange = async (state, sourcePeer) => {
@@ -512,8 +532,7 @@ export default function App() {
                 setIsConnected(true);
                 setStatusMessage("Connected! Sending files...");
                 requestWakeLock();
-                describeRoute();
-                setTimeout(describeRoute, 2500);
+                scheduleRouteRefresh();
               }
               // Start as soon as every stripe is up; otherwise give slower
               // stripes a short grace period and let sendFile pull them in
@@ -748,9 +767,13 @@ export default function App() {
   const startSendingFiles = async (channels) => {
     setStep("transferring");
     cancelTransferRef.current = false;
+    let failed = false;
 
     for (let i = 0; i < files.length; i++) {
-      if (cancelTransferRef.current) break;
+      if (cancelTransferRef.current) {
+        failed = true;
+        break;
+      }
       const file = files[i];
 
       try {
@@ -769,11 +792,27 @@ export default function App() {
         ]);
       } catch (e) {
         console.error("Error sending file:", file.name, e);
+        failed = true;
         setStatusMessage("Transfer interrupted.");
         break;
       }
     }
 
+    if (failed) {
+      setIsFinished(false);
+      return;
+    }
+
+    // Tell the receiver there are no more files, so its screen can show Done
+    // at the same moment as the sender's instead of staying "In Progress".
+    const open = channels.find((c) => c && c.readyState === "open");
+    if (open) {
+      try {
+        open.send(JSON.stringify({ type: "TRANSFER_DONE" }));
+      } catch (e) {}
+    }
+
+    setCurrentTransfer(null);
     setIsFinished(true);
     setStatusMessage("All files sent successfully!");
   };
@@ -932,8 +971,7 @@ export default function App() {
         setStep("transferring");
         setStatusMessage("Connected! Receiving files...");
         requestWakeLock();
-        describeRoute();
-        setTimeout(describeRoute, 2500);
+        scheduleRouteRefresh();
       },
       onClose: () => {
         const anyOpen = receiver.state.channels.some((c) => c.readyState === "open");
@@ -966,6 +1004,11 @@ export default function App() {
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+      },
+      onAllDone: () => {
+        setCurrentTransfer(null);
+        setIsFinished(true);
+        setStatusMessage("All files received!");
       }
     });
 
@@ -1132,7 +1175,7 @@ export default function App() {
                     linkInfo
                       ? `${linkInfo.localType}/${linkInfo.remoteType} ${linkInfo.localAddress} ↔ ${linkInfo.remoteAddress} (${linkInfo.protocol})${
                           linkInfo.rttMs != null ? `, ${linkInfo.rttMs} ms RTT` : ""
-                        }`
+                        }${linkInfo.laneCount != null ? `, ${linkInfo.laneCount} lanes open` : ""}`
                       : undefined
                   }
                 >
@@ -1142,6 +1185,9 @@ export default function App() {
                     ? "Via internet (slow)"
                     : "Direct"}
                   {linkInfo && linkInfo.rttMs != null ? ` • ${linkInfo.rttMs} ms` : ""}
+                  {linkInfo && linkInfo.stripeCount > 1
+                    ? ` • ${linkInfo.connectedPeers}/${linkInfo.stripeCount} links`
+                    : ""}
                 </span>
               )}
             </div>
