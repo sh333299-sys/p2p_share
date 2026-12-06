@@ -1,10 +1,13 @@
 // src/native/lanServer.js
 // Thin wrapper around the native LanServer plugin and the native file picker.
 // Fast mode only exists in the Android app; the web build keeps using WebRTC.
+/* global __APP_VERSION__ */
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { FilePicker as NativeFilePicker } from "@capawesome/capacitor-file-picker";
 
 export const LanServer = registerPlugin("LanServer");
+
+const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.0";
 
 export function canUseLanMode() {
   try {
@@ -33,6 +36,8 @@ export async function pickFilesForLan() {
 export async function startLanServer(files, port = 8080) {
   return LanServer.start({
     port,
+    // Shown on the receiver page so it is obvious which build is installed.
+    version: APP_VERSION,
     files: files.map(({ id, name, size, mimeType, uri }) => ({ id, name, size, mimeType, uri }))
   });
 }
@@ -50,5 +55,15 @@ export async function getLanServerStatus() {
     return await LanServer.getStatus();
   } catch (e) {
     return null;
+  }
+}
+
+// One tap to the system hotspot + USB tethering screen (5 GHz band toggle).
+export async function openNetworkSettings(which = "tether") {
+  try {
+    await LanServer.openSettings({ which });
+    return true;
+  } catch (e) {
+    return false;
   }
 }

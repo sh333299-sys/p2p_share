@@ -1,11 +1,14 @@
 package com.shivam.p2pshare;
 
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.PowerManager;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowManager;
 
@@ -90,6 +93,7 @@ public class LanServerPlugin extends Plugin {
     private volatile boolean running = false;
     private volatile int port = 0;
     private volatile String token = "";
+    private volatile String version = "";
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private ExecutorService clientPool;
@@ -153,10 +157,14 @@ public class LanServerPlugin extends Plugin {
             return;
         }
 
+        String appVersion = call.getString("version");
+        if (appVersion == null) appVersion = "";
+
         synchronized (lock) {
             serverSocket = socket;
             entries = parsed;
             port = boundPort;
+            version = appVersion;
             token = Long.toHexString(System.nanoTime()) + Long.toHexString(Double.doubleToLongBits(Math.random()));
             totalSent.set(0);
             clientPool = Executors.newCachedThreadPool();
@@ -179,6 +187,41 @@ public class LanServerPlugin extends Plugin {
     @PluginMethod
     public void getStatus(PluginCall call) {
         call.resolve(buildStatus());
+    }
+
+    /**
+     * Opens the system hotspot/tethering screen so switching the AP band to
+     * 5 GHz or turning on USB tethering is one tap instead of a hunt through
+     * Settings. Purely a convenience: the server itself needs no setup.
+     */
+    @PluginMethod
+    public void openSettings(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("App is not in the foreground");
+            return;
+        }
+        String which = call.getString("which", "tether");
+        Intent intent;
+        if ("wireless".equals(which)) {
+            intent = new Intent(Settings.ACTION_WIRELESS_SETTINGS);
+        } else {
+            intent = new Intent("android.settings.TETHER_SETTINGS");
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            activity.startActivity(intent);
+        } catch (Exception e) {
+            try {
+                activity.startActivity(
+                    new Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                );
+            } catch (Exception ignored) {
+                call.reject("Could not open settings: " + e.getMessage());
+                return;
+            }
+        }
+        call.resolve();
     }
 
     @Override
@@ -304,11 +347,18 @@ public class LanServerPlugin extends Plugin {
             String rawPath = parts[1];
 
             // Drain headers (the body is not used: only GET/HEAD are served).
+            // Keep Range so downloads can be resumed and, on a flaky link, split
+            // into several parallel connections by the receiver.
             int headerBytes = 0;
+            String rangeHeader = null;
             String line;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
                 headerBytes += line.length();
                 if (headerBytes > 16384) return;
+                int colon = line.indexOf(':');
+                if (colon > 0 && "range".equalsIgnoreCase(line.substring(0, colon).trim())) {
+                    rangeHeader = line.substring(colon + 1).trim();
+                }
             }
 
             String path = rawPath;
@@ -342,7 +392,7 @@ public class LanServerPlugin extends Plugin {
             } else if ("/health".equals(rest)) {
                 writeText(socket, 200, "text/plain; charset=utf-8", "ok");
             } else if (rest.startsWith("/f/")) {
-                serveFile(socket, method, rest.substring(3));
+                serveFile(socket, method, rest.substring(3), rangeHeader);
             } else if (rest.startsWith("/speedtest")) {
                 serveSpeedTest(socket, method, parseMegabytes(query));
             } else if (rest.startsWith("/filetest")) {
@@ -359,7 +409,7 @@ public class LanServerPlugin extends Plugin {
         }
     }
 
-    private void serveFile(Socket socket, String method, String id) throws IOException {
+    private void serveFile(Socket socket, String method, String id, String rangeHeader) throws IOException {
         Entry entry = null;
         synchronized (lock) {
             for (Entry e : entries) {
@@ -378,8 +428,25 @@ public class LanServerPlugin extends Plugin {
         if (size <= 0) size = resolveSize(entry.uri);
 
         OutputStream out = socket.getOutputStream();
+
+        long start = 0;
+        long end = size > 0 ? size - 1 : -1;
+        boolean partial = false;
+        if (rangeHeader != null && size > 0 && rangeHeader.startsWith("bytes=")) {
+            long[] range = parseRange(rangeHeader, size);
+            if (range == null) {
+                writeHead(out, 416, "Range Not Satisfiable", "text/plain; charset=utf-8", 0, null, "bytes */" + size);
+                out.flush();
+                return;
+            }
+            start = range[0];
+            end = range[1];
+            partial = true;
+        }
+        long length = size > 0 ? end - start + 1 : -1;
+
         if ("HEAD".equals(method)) {
-            writeHead(out, 200, "OK", entry.mimeType, size, entry.name);
+            writeHead(out, 200, "OK", entry.mimeType, size, entry.name, null);
             return;
         }
 
@@ -395,17 +462,29 @@ public class LanServerPlugin extends Plugin {
             return;
         }
 
-        writeHead(out, 200, "OK", entry.mimeType, size, entry.name);
+        String contentRange = partial ? ("bytes " + start + "-" + end + "/" + size) : null;
+        writeHead(
+            out,
+            partial ? 206 : 200,
+            partial ? "Partial Content" : "OK",
+            entry.mimeType,
+            length,
+            entry.name,
+            contentRange
+        );
+
         byte[] buffer = new byte[COPY_BUFFER];
-        long written = 0;
+        long remaining = length;
         try {
-            int read;
-            while ((read = data.read(buffer)) != -1) {
+            if (start > 0) skipFully(data, start);
+            while (remaining != 0) {
+                int want = remaining < 0 ? buffer.length : (int) Math.min(buffer.length, remaining);
+                int read = data.read(buffer, 0, want);
+                if (read == -1) break;
                 out.write(buffer, 0, read);
-                written += read;
+                if (remaining > 0) remaining -= read;
                 entry.sent.addAndGet(read);
                 totalSent.addAndGet(read);
-                if (size > 0 && written >= size) break;
             }
             out.flush();
         } catch (IOException e) {
@@ -414,6 +493,51 @@ public class LanServerPlugin extends Plugin {
             try {
                 data.close();
             } catch (Exception ignored) {}
+        }
+    }
+
+    /** "bytes=START-END", "bytes=START-" or "bytes=-SUFFIX". Only a single range is served. */
+    private static long[] parseRange(String header, long size) {
+        String value = header.substring("bytes=".length()).trim();
+        int comma = value.indexOf(',');
+        if (comma >= 0) value = value.substring(0, comma).trim();
+        int dash = value.indexOf('-');
+        if (dash < 0) return null;
+        String from = value.substring(0, dash).trim();
+        String to = value.substring(dash + 1).trim();
+        long start;
+        long end;
+        try {
+            if (from.isEmpty()) {
+                long suffix = Long.parseLong(to);
+                if (suffix <= 0) return null;
+                start = Math.max(0, size - suffix);
+                end = size - 1;
+            } else {
+                start = Long.parseLong(from);
+                end = to.isEmpty() ? size - 1 : Long.parseLong(to);
+            }
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (start < 0 || start >= size || end < start) return null;
+        if (end >= size) end = size - 1;
+        return new long[] { start, end };
+    }
+
+    private static void skipFully(InputStream in, long bytes) throws IOException {
+        long left = bytes;
+        byte[] scratch = null;
+        while (left > 0) {
+            long skipped = in.skip(left);
+            if (skipped > 0) {
+                left -= skipped;
+                continue;
+            }
+            if (scratch == null) scratch = new byte[64 * 1024];
+            int read = in.read(scratch, 0, (int) Math.min(scratch.length, left));
+            if (read < 0) return;
+            left -= read;
         }
     }
 
@@ -426,7 +550,7 @@ public class LanServerPlugin extends Plugin {
     private void serveSpeedTest(Socket socket, String method, int megabytes) throws IOException {
         long total = (long) megabytes * 1024L * 1024L;
         OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 256 * 1024);
-        writeHead(out, 200, "OK", "application/octet-stream", total, "speedtest.bin");
+        writeHead(out, 200, "OK", "application/octet-stream", total, "speedtest.bin", null);
         if ("HEAD".equals(method)) {
             out.flush();
             return;
@@ -549,13 +673,21 @@ public class LanServerPlugin extends Plugin {
         return -1;
     }
 
-    private void writeHead(OutputStream out, int code, String reason, String contentType, long contentLength, String filename)
-        throws IOException {
+    private void writeHead(
+        OutputStream out,
+        int code,
+        String reason,
+        String contentType,
+        long contentLength,
+        String filename,
+        String contentRange
+    ) throws IOException {
         StringBuilder head = new StringBuilder(320);
         head.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n");
         head.append("Content-Type: ").append(contentType == null ? "application/octet-stream" : contentType).append("\r\n");
         if (contentLength >= 0) head.append("Content-Length: ").append(contentLength).append("\r\n");
-        head.append("Accept-Ranges: none\r\n");
+        head.append("Accept-Ranges: bytes\r\n");
+        if (contentRange != null) head.append("Content-Range: ").append(contentRange).append("\r\n");
         head.append("Cache-Control: no-store\r\n");
         head.append("X-Content-Type-Options: nosniff\r\n");
         head.append("Connection: close\r\n");
@@ -582,7 +714,7 @@ public class LanServerPlugin extends Plugin {
     private void writeText(Socket socket, int code, String contentType, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         OutputStream out = socket.getOutputStream();
-        writeHead(out, code, reason(code), contentType, bytes.length, null);
+        writeHead(out, code, reason(code), contentType, bytes.length, null, null);
         out.write(bytes);
         out.flush();
     }
@@ -593,6 +725,8 @@ public class LanServerPlugin extends Plugin {
                 return "OK";
             case 404:
                 return "Not Found";
+            case 416:
+                return "Range Not Satisfiable";
             case 500:
                 return "Internal Server Error";
             default:
@@ -618,6 +752,7 @@ public class LanServerPlugin extends Plugin {
         JSObject status = new JSObject();
         status.put("running", running);
         status.put("port", port);
+        status.put("version", version);
 
         List<Addr> addresses = collectAddresses();
         List<String> urls = buildUrls(addresses);
@@ -774,8 +909,10 @@ public class LanServerPlugin extends Plugin {
     }
 
     private static int score(String name, String ip) {
+        // USB tethering is both faster and more stable than the hotspot radio,
+        // so it wins whenever it is available and becomes the primary link.
+        if (isUsb(name)) return 305;
         if (isHotspot(name)) return 300;
-        if (isUsb(name)) return 295;
         if ("wlan0".equals(name) || name.startsWith("wlan")) return 290;
         if (name.startsWith("eth")) return 280;
         if (isRfc1918(ip)) return 200;
@@ -840,25 +977,33 @@ public class LanServerPlugin extends Plugin {
             ".total{font-size:14px}.speed{color:#86efac}" +
             "button.test{background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer}" +
             ".hint{margin-top:18px;font-size:12px;color:#94a3b8;line-height:1.5}" +
+            ".build{font-size:11px;color:#64748b;margin-top:3px}" +
+            ".verdict{margin-top:10px;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.5;display:none}" +
+            ".verdict.good{background:#052e1a;border:1px solid #166534;color:#bbf7d0}" +
+            ".verdict.warn{background:#2a2107;border:1px solid #92400e;color:#fde68a}" +
+            ".verdict.bad{background:#2a0f12;border:1px solid #991b1b;color:#fecaca}" +
             "</style></head><body><div class=\"wrap\">" +
             "<h1>P2P Share</h1><div class=\"muted\">Fast Wi-Fi transfer — files stay on this network.</div>" +
+            "<div class=\"build\" id=\"build\"></div>" +
             "<div class=\"card\"><div class=\"row\"><span class=\"total\">Total</span><span class=\"total\" id=\"total\">…</span></div>" +
             "<div class=\"row\" style=\"margin-top:6px\"><span class=\"muted\">Delivered</span><span class=\"muted speed\" id=\"speed\">0.0 MB/s</span></div>" +
             "<div class=\"bar\"><i id=\"totalbar\"></i></div></div>" +
-            "<div class=\"card\"><div class=\"row\"><span class=\"total\">Link test</span><button class=\"test\" id=\"spd\">Test speed</button></div>" +
-            "<div class=\"muted\" id=\"spdout\" style=\"margin-top:8px\">Checks raw TCP speed to this phone (does not read the files).</div>" +
+            "<div class=\"card\"><div class=\"row\"><span class=\"total\">Speed check</span><button class=\"test\" id=\"spd\">Check again</button></div>" +
+            "<div class=\"muted\" id=\"spdout\" style=\"margin-top:8px\">Checking this link…</div>" +
+            "<div class=\"verdict\" id=\"verdict\"></div>" +
             "<div class=\"row\" style=\"margin-top:14px\"><span class=\"total\">File read</span><button class=\"test\" id=\"ftd\">Test file</button></div>" +
-            "<div class=\"muted\" id=\"ftdout\" style=\"margin-top:8px\">Reads the first picked file on the phone (no network).</div></div>" +
+            "<div class=\"muted\" id=\"ftdout\" style=\"margin-top:8px\">Reads the largest picked file on the phone (no network).</div></div>" +
             "<div class=\"card\" id=\"list\"><div class=\"muted\">Loading files…</div></div>" +
-            "<div class=\"hint\">Keep the sender app open. Tap a file to download. If the link test is fast but files are slow, the file is cloud-backed — pick one stored on the phone.</div>" +
+            "<div class=\"hint\">Keep the sender app open. Tap a file to download. Downloads resume if the link drops. If the speed check is fast but a file is slow, the file is cloud-backed — pick one stored on the phone.</div>" +
             "</div><script>" +
             "var built=false,lastBytes=0,lastTime=0;" +
+            "var BUILD='" + version + "';if(BUILD)document.getElementById('build').textContent='Build v'+BUILD;" +
             "function fmt(n){if(!n)return '0 B';var u=['B','KB','MB','GB','TB'],i=Math.floor(Math.log(n)/Math.log(1024));return (n/Math.pow(1024,i)).toFixed(i?1:0)+' '+u[i]}" +
             "function render(s){var list=document.getElementById('list');if(!built){list.innerHTML='';s.files.forEach(function(f){var d=document.createElement('div');d.className='file';" +
             "var r=document.createElement('div');r.className='row';var a=document.createElement('div');" +
             "var nm=document.createElement('div');nm.className='name';nm.textContent=f.name;var sz=document.createElement('div');sz.className='size';sz.textContent=fmt(f.size);" +
             "a.appendChild(nm);a.appendChild(sz);r.appendChild(a);" +
-            "var link=document.createElement('a');link.className='dl';link.href='f/'+encodeURIComponent(f.id);link.textContent='Download';r.appendChild(link);" +
+            "var link=document.createElement('a');link.className='dl';link.href='f/'+encodeURIComponent(f.id);link.textContent='Download';link.onclick=function(){downloading=true;};r.appendChild(link);" +
             "d.appendChild(r);var bar=document.createElement('div');bar.className='bar';var fill=document.createElement('i');fill.id='b_'+f.id;bar.appendChild(fill);d.appendChild(bar);list.appendChild(d);});built=true;}" +
             "document.getElementById('total').textContent=fmt(s.totalBytes);" +
             "s.files.forEach(function(f){var b=document.getElementById('b_'+f.id);if(b)b.style.width=(f.size?Math.min(100,f.sent/f.size*100):0)+'%';});" +
@@ -866,19 +1011,22 @@ public class LanServerPlugin extends Plugin {
             "lastBytes=s.sentBytes;lastTime=now;" +
             "document.getElementById('totalbar').style.width=(s.totalBytes?Math.min(100,s.sentBytes/s.totalBytes*100):0)+'%';}" +
             "function poll(){fetch('status',{cache:'no-store'}).then(function(r){return r.json()}).then(render).catch(function(){}).then(function(){setTimeout(poll,1000)});}" +
-            "var spdTesting=false;" +
-            "function testSpeed(){if(spdTesting)return;spdTesting=true;var out=document.getElementById('spdout');out.textContent='Testing…';var total=0,t0=Date.now(),last=0;" +
-            "fetch('speedtest?mb=24',{cache:'no-store'}).then(function(r){if(!r.body||!r.body.getReader)throw new Error('stream unsupported');var rd=r.body.getReader();" +
-            "function pump(){return rd.read().then(function(res){if(res.done){spdTesting=false;var sec=Math.max(0.2,(Date.now()-t0)/1000);out.textContent='Link: '+(total/1048576/sec).toFixed(1)+' MB/s ('+(total/1048576).toFixed(0)+' MB in '+sec.toFixed(1)+'s)';return;}" +
-            "total+=res.value.length;var now=Date.now();if(now-last>=300){last=now;out.textContent='Link: '+(total/1048576/(Math.max(0.2,(now-t0)/1000))).toFixed(1)+' MB/s';}" +
-            "return pump();});}" +
-            "return pump();}).catch(function(e){spdTesting=false;out.textContent='Speed test unavailable: '+(e&&e.message||e);});}" +
-            "document.getElementById('spd').onclick=testSpeed;" +
+            "var checking=false,downloading=false;" +
+            "function fmtSpeed(m){return (Math.round(m*100)/100).toFixed(m>=10?1:2);}" +
+            "function oneConn(mb){var t0=performance.now();return fetch('speedtest?mb='+mb,{cache:'no-store'}).then(function(r){return r.arrayBuffer();}).then(function(b){var sec=Math.max(0.05,(performance.now()-t0)/1000);return (b.byteLength/1048576)/sec;});}" +
+            "function manyConn(count,mb){var t0=performance.now();var jobs=[];for(var i=0;i<count;i++){jobs.push(fetch('speedtest?mb='+mb,{cache:'no-store'}).then(function(r){return r.arrayBuffer();}));}return Promise.all(jobs).then(function(){var sec=Math.max(0.05,(performance.now()-t0)/1000);return (count*mb)/sec;});}" +
+            "function verdict(s,p){var box=document.getElementById('verdict');box.style.display='block';var mbps=Math.round(s*8);if(s>=15){box.className='verdict good';box.innerHTML='✅ Fast link (~'+mbps+' Mbps). Downloads should run at full speed.';}else if(p>=s*1.6){box.className='verdict warn';box.innerHTML='⚠️ One connection peaks at '+fmtSpeed(s)+' MB/s but 4 reach '+fmtSpeed(p)+' MB/s. The link has headroom — USB tethering is the fastest path.';}else{box.className='verdict bad';box.innerHTML='🐢 The Wi-Fi link is ~'+mbps+' Mbps ('+fmtSpeed(s)+' MB/s), typical of a <b>2.4 GHz hotspot</b>. For 20+ MB/s: set the hotspot to <b>5 GHz</b> (Settings → Hotspot → AP band), turn off the phone Wi-Fi, or enable <b>USB tethering</b> and open the USB address shown in the app.';}}" +
+            "function runCheck(auto){if(checking)return;if(auto&&downloading){document.getElementById('spdout').textContent='Skipped while a download is running.';return;}checking=true;var out=document.getElementById('spdout');var box=document.getElementById('verdict');box.style.display='none';out.textContent='Checking this link…';var s=0,p=0;" +
+            "oneConn(4).then(function(v){s=v;if(s>=15)return;out.textContent='1 connection: '+fmtSpeed(s)+' MB/s — testing 4 connections…';return manyConn(4,2).then(function(x){p=x;});})" +
+            ".then(function(){out.textContent='1 connection: '+fmtSpeed(s)+' MB/s'+(p?' · 4 connections: '+fmtSpeed(p)+' MB/s':'');verdict(s,p||s);})" +
+            ".catch(function(e){out.textContent='Speed check unavailable: '+(e&&e.message||e);})" +
+            ".then(function(){checking=false;});}" +
+            "document.getElementById('spd').onclick=function(){runCheck(false);};" +
             "var ftdTesting=false;" +
             "function testFile(){if(ftdTesting)return;ftdTesting=true;var out=document.getElementById('ftdout');out.textContent='Reading…';" +
             "fetch('filetest?mb=16',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){ftdTesting=false;if(j.error){out.textContent='File test failed: '+j.error;return;}var speed=Number(j.mbps);var label=speed>=100?'fast (local storage)':speed.toFixed(1)+' MB/s';out.textContent='File: '+label+' ('+Math.round(j.bytes/1048576)+' MB in '+j.seconds+'s)';}).catch(function(e){ftdTesting=false;out.textContent='File test unavailable: '+(e&&e.message||e);});}" +
             "document.getElementById('ftd').onclick=testFile;" +
-            "poll();</script></body></html>"
+            "poll();setTimeout(function(){runCheck(true);},700);</script></body></html>"
         );
     }
 }

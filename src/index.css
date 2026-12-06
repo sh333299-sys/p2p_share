@@ -899,3 +899,29 @@ body {
   align-self: center;
   white-space: nowrap;
 }
+
+.lan-usb-tip {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: #1c1917;
+  border: 1px solid #78350f;
+  color: #fde68a;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.lan-usb-tip strong {
+  color: #fcd34d;
+}
+
+.lan-build {
+  margin-top: 10px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.lan-settings-btn {
+  display: block;
+  margin-top: 10px;
+}

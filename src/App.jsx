@@ -1356,14 +1356,18 @@ export default function App() {
           <div className="card">
             <h2 className="card-title">How do you want to send?</h2>
             <p className="card-subtitle">
-              Fast Wi-Fi streams over direct TCP and reaches full hotspot speed. Internet mode
-              uses WebRTC and works when the devices are on different networks.
+              Fast Wi-Fi streams over direct TCP and reaches full hotspot speed. If a download is
+              slow, the receiver page tells you whether the hotspot link or the file is the
+              bottleneck. Internet mode uses WebRTC and works across different networks.
             </p>
             <div className="action-cards" style={{ marginTop: "18px" }}>
               <div className="action-card" onClick={startFastMode}>
                 <div className="card-avatar send-avatar">⚡</div>
                 <h3>Fast Wi-Fi</h3>
-                <p>20+ MB/s on 5 GHz. The other device just opens a link in its browser.</p>
+                <p>
+                  Up to 20+ MB/s on 5 GHz (USB tethering is fastest). The other device just opens a
+                  link in its browser.
+                </p>
                 <button type="button" className="btn btn-primary full-width">
                   Choose Files
                 </button>
@@ -1385,6 +1389,7 @@ export default function App() {
             info={lanInfo}
             status={lanStatus}
             files={lanFiles}
+            version={CURRENT_VERSION}
             onStop={resetAll}
           />
         )}

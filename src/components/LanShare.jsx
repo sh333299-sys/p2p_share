@@ -2,6 +2,7 @@
 import React, { useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { formatBytes } from "./FilePicker";
+import { openNetworkSettings } from "../native/lanServer";
 
 function fallbackCopy(text) {
   try {
@@ -28,10 +29,13 @@ const KIND_LABELS = {
   lan: "LAN"
 };
 
-export default function LanShare({ info, status, files = [], onStop }) {
+export default function LanShare({ info, status, files = [], version, onStop }) {
   const [copied, setCopied] = useState(false);
 
-  const url = (info && info.url) || (status && status.url) || "";
+  // Prefer the live status: when USB tethering is switched on, the plugin
+  // re-ranks the interfaces and promotes the USB address, and this screen
+  // (plus the QR code) should follow it without a restart.
+  const url = (status && status.url) || (info && info.url) || "";
   const urls =
     (info && Array.isArray(info.urls) && info.urls.length ? info.urls : null) ||
     (status && Array.isArray(status.urls) ? status.urls : []);
@@ -40,7 +44,9 @@ export default function LanShare({ info, status, files = [], onStop }) {
     (info && Array.isArray(info.links) && info.links.length ? info.links : null) ||
     urls.map((candidate) => ({ url: candidate }));
   const primary = links.find((link) => link.url === url) || links[0] || {};
-  const usbLink = links.find((link) => link.kind === "usb" && link.url !== url);
+  const usbLink = links.find((link) => link.kind === "usb");
+  const usbIsPrimary = Boolean(usbLink && primary.kind === "usb");
+  const showUsbHint = !usbLink && primary.kind !== "usb";
   const totalBytes =
     (status && status.totalBytes) || files.reduce((sum, file) => sum + (file.size || 0), 0);
   const sentBytes = (status && status.sentBytes) || 0;
@@ -139,11 +145,33 @@ export default function LanShare({ info, status, files = [], onStop }) {
         </div>
       )}
 
-      {usbLink && (
+      {usbLink && !usbIsPrimary && (
         <p className="text-muted lan-hint">
           ⚡ Faster link available: <strong>USB tethering</strong> at <code>{usbLink.url}</code>.
-          Enable USB tethering and open that address on the connected computer.
+          Open that address on the connected computer.
         </p>
+      )}
+
+      {usbIsPrimary && (
+        <p className="text-muted lan-hint">
+          ✅ Using <strong>USB tethering</strong> — the fastest, most stable link.
+        </p>
+      )}
+
+      {showUsbHint && (
+        <div className="lan-usb-tip">
+          <strong>⚡ Want 20+ MB/s?</strong> A 2.4 GHz hotspot tops out around 4–5 MB/s. Plug the
+          phone into the computer, turn on <strong>USB tethering</strong>, and this screen switches
+          to the fast USB address automatically. For Wi-Fi, set the hotspot band to{" "}
+          <strong>5 GHz</strong>.
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm lan-settings-btn"
+            onClick={() => openNetworkSettings("tether")}
+          >
+            Open hotspot &amp; USB settings
+          </button>
+        </div>
       )}
 
       {links.length > 1 && (
@@ -162,9 +190,11 @@ export default function LanShare({ info, status, files = [], onStop }) {
 
       <p className="text-muted lan-hint">
         Keep this screen open while sharing. The other device does not need the app — just a browser.
-        If a download looks slow, tap <strong>Test speed</strong> on that page: it measures the raw
-        hotspot link, so you can tell a weak Wi-Fi link from a file that is still stored in the cloud.
+        The receiver page now checks the link automatically and tells you when the hotspot itself is
+        the bottleneck.
       </p>
+
+      {version && <p className="text-muted lan-build">Build v{version}</p>}
 
       <button type="button" className="btn btn-ghost full-width" onClick={onStop}>
         Stop sharing
