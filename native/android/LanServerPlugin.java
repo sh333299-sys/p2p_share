@@ -19,6 +19,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -62,7 +63,8 @@ public class LanServerPlugin extends Plugin {
     private static final int DEFAULT_PORT = 8080;
     private static final int PORT_TRIES = 20;
     private static final int REQUEST_TIMEOUT_MS = 20000;
-    private static final int COPY_BUFFER = 256 * 1024;
+    private static final int COPY_BUFFER = 1024 * 1024;
+    private static final int SEND_BUFFER = 2 * 1024 * 1024;
 
     private static final class Entry {
 
@@ -216,7 +218,7 @@ public class LanServerPlugin extends Plugin {
                             try {
                                 // Bulk transfer: keep a generous send buffer and
                                 // never let Nagle pace 256 KB writes.
-                                client.setSendBufferSize(1024 * 1024);
+                                client.setSendBufferSize(SEND_BUFFER);
                                 client.setTcpNoDelay(true);
                             } catch (Exception ignored) {}
                             ExecutorService pool;
@@ -310,8 +312,12 @@ public class LanServerPlugin extends Plugin {
             }
 
             String path = rawPath;
+            String query = "";
             int question = path.indexOf('?');
-            if (question >= 0) path = path.substring(0, question);
+            if (question >= 0) {
+                query = path.substring(question + 1);
+                path = path.substring(0, question);
+            }
 
             if ("/".equals(path)) {
                 writeText(socket, 200, "text/html; charset=utf-8", landingPage());
@@ -337,6 +343,8 @@ public class LanServerPlugin extends Plugin {
                 writeText(socket, 200, "text/plain; charset=utf-8", "ok");
             } else if (rest.startsWith("/f/")) {
                 serveFile(socket, method, rest.substring(3));
+            } else if (rest.startsWith("/speedtest")) {
+                serveSpeedTest(socket, method, parseMegabytes(query));
             } else {
                 writeText(socket, 404, "text/plain; charset=utf-8", "Not found");
             }
@@ -405,6 +413,49 @@ public class LanServerPlugin extends Plugin {
                 data.close();
             } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * Raw TCP throughput probe. The bytes are generated in memory, so this
+     * measures the hotspot link alone; if this is fast but a real file is not,
+     * the bottleneck is the file's content provider (for example a file that
+     * is still stored in the cloud and gets fetched through mobile data).
+     */
+    private void serveSpeedTest(Socket socket, String method, int megabytes) throws IOException {
+        long total = (long) megabytes * 1024L * 1024L;
+        OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 256 * 1024);
+        writeHead(out, 200, "OK", "application/octet-stream", total, "speedtest.bin");
+        if ("HEAD".equals(method)) {
+            out.flush();
+            return;
+        }
+        byte[] chunk = new byte[64 * 1024];
+        long written = 0;
+        try {
+            while (written < total) {
+                int size = (int) Math.min(chunk.length, total - written);
+                out.write(chunk, 0, size);
+                written += size;
+            }
+            out.flush();
+        } catch (IOException e) {
+            // The browser stopped the test early.
+        }
+    }
+
+    private static int parseMegabytes(String query) {
+        int megabytes = 32;
+        if (query != null) {
+            for (String pair : query.split("&")) {
+                int equals = pair.indexOf('=');
+                if (equals <= 0) continue;
+                if (!"mb".equals(pair.substring(0, equals))) continue;
+                try {
+                    megabytes = Integer.parseInt(pair.substring(equals + 1));
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return Math.max(1, Math.min(512, megabytes));
     }
 
     private InputStream openStream(String uri) throws IOException {
@@ -514,9 +565,11 @@ public class LanServerPlugin extends Plugin {
         status.put("running", running);
         status.put("port", port);
 
-        List<String> urls = buildUrls();
+        List<Addr> addresses = collectAddresses();
+        List<String> urls = buildUrls(addresses);
         status.put("url", urls.isEmpty() ? "" : urls.get(0));
         status.put("urls", new JSArray(urls));
+        status.put("links", buildLinks(addresses));
 
         List<JSObject> files = new ArrayList<>();
         long total = 0;
@@ -537,13 +590,51 @@ public class LanServerPlugin extends Plugin {
         return status;
     }
 
-    private List<String> buildUrls() {
+    private static final class Addr {
+
+        final String host;
+        final String iface;
+        final int score;
+
+        Addr(String host, String iface, int score) {
+            this.host = host;
+            this.iface = iface;
+            this.score = score;
+        }
+    }
+
+    private List<String> buildUrls(List<Addr> addresses) {
         List<String> urls = new ArrayList<>();
         if (port <= 0 || token == null || token.isEmpty()) return urls;
-        for (String address : collectAddresses()) {
-            urls.add("http://" + address + ":" + port + "/" + token + "/");
-        }
+        for (Addr address : addresses) urls.add(buildUrl(address));
         return urls;
+    }
+
+    private String buildUrl(Addr address) {
+        return "http://" + address.host + ":" + port + "/" + token + "/";
+    }
+
+    /** Same addresses as `urls`, plus the interface name and a friendly kind. */
+    private JSArray buildLinks(List<Addr> addresses) {
+        JSArray links = new JSArray();
+        if (port <= 0 || token == null || token.isEmpty()) return links;
+        for (Addr address : addresses) {
+            JSObject link = new JSObject();
+            link.put("url", buildUrl(address));
+            link.put("ip", address.host);
+            link.put("iface", address.iface);
+            link.put("kind", kind(address.iface));
+            links.put(link);
+        }
+        return links;
+    }
+
+    private static String kind(String name) {
+        if (isUsb(name)) return "usb";
+        if (isHotspot(name)) return "hotspot";
+        if (name.startsWith("wlan")) return "wifi";
+        if (name.startsWith("eth")) return "ethernet";
+        return "lan";
     }
 
     /**
@@ -552,9 +643,8 @@ public class LanServerPlugin extends Plugin {
      * cellular interfaces are excluded so the QR never points at a public
      * carrier address.
      */
-    private List<String> collectAddresses() {
-        final List<int[]> scores = new ArrayList<>();
-        final List<String> hosts = new ArrayList<>();
+    private List<Addr> collectAddresses() {
+        final List<Addr> found = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -572,32 +662,33 @@ public class LanServerPlugin extends Plugin {
                         if (host == null || host.isEmpty() || "0.0.0.0".equals(host)) continue;
                         int score = score(name, host);
                         if (score <= 0) continue;
-                        hosts.add(host);
-                        scores.add(new int[] { score });
+                        found.add(new Addr(host, name, score));
                     }
                 } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {}
 
-        // Sort by score descending while keeping hosts in sync.
-        Integer[] order = new Integer[hosts.size()];
-        for (int i = 0; i < order.length; i++) order[i] = i;
-        final List<String> hostList = hosts;
-        final List<int[]> scoreList = scores;
-        java.util.Arrays.sort(
-            order,
-            new java.util.Comparator<Integer>() {
+        // Stable, highest first; then drop duplicate hosts keeping the best entry.
+        java.util.Collections.sort(
+            found,
+            new java.util.Comparator<Addr>() {
                 @Override
-                public int compare(Integer a, Integer b) {
-                    return Integer.compare(scoreList.get(b)[0], scoreList.get(a)[0]);
+                public int compare(Addr a, Addr b) {
+                    return Integer.compare(b.score, a.score);
                 }
             }
         );
 
-        List<String> ordered = new ArrayList<>();
-        for (Integer index : order) {
-            String host = hostList.get(index);
-            if (!ordered.contains(host)) ordered.add(host);
+        List<Addr> ordered = new ArrayList<>();
+        for (Addr address : found) {
+            boolean duplicate = false;
+            for (Addr kept : ordered) {
+                if (kept.host.equals(address.host)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) ordered.add(address);
         }
         return ordered;
     }
@@ -614,14 +705,23 @@ public class LanServerPlugin extends Plugin {
         );
     }
 
-    private static int score(String name, String ip) {
-        boolean hotspot =
+    private static boolean isHotspot(String name) {
+        return (
             name.startsWith("ap") ||
             name.startsWith("softap") ||
             name.startsWith("swlan") ||
             name.startsWith("tether") ||
-            "wlan1".equals(name);
-        if (hotspot) return 300;
+            "wlan1".equals(name)
+        );
+    }
+
+    private static boolean isUsb(String name) {
+        return name.startsWith("rndis") || name.startsWith("usb");
+    }
+
+    private static int score(String name, String ip) {
+        if (isHotspot(name)) return 300;
+        if (isUsb(name)) return 295;
         if ("wlan0".equals(name) || name.startsWith("wlan")) return 290;
         if (name.startsWith("eth")) return 280;
         if (isRfc1918(ip)) return 200;
@@ -684,14 +784,17 @@ public class LanServerPlugin extends Plugin {
             ".bar>i{display:block;height:100%;background:#22c55e;width:0%;transition:width .25s}" +
             "a.dl{display:inline-block;margin-top:10px;background:#2563eb;color:#fff;text-decoration:none;padding:8px 14px;border-radius:10px;font-size:14px;font-weight:600}" +
             ".total{font-size:14px}.speed{color:#86efac}" +
+            "button.test{background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer}" +
             ".hint{margin-top:18px;font-size:12px;color:#94a3b8;line-height:1.5}" +
             "</style></head><body><div class=\"wrap\">" +
             "<h1>P2P Share</h1><div class=\"muted\">Fast Wi-Fi transfer — files stay on this network.</div>" +
             "<div class=\"card\"><div class=\"row\"><span class=\"total\">Total</span><span class=\"total\" id=\"total\">…</span></div>" +
             "<div class=\"row\" style=\"margin-top:6px\"><span class=\"muted\">Delivered</span><span class=\"muted speed\" id=\"speed\">0.0 MB/s</span></div>" +
             "<div class=\"bar\"><i id=\"totalbar\"></i></div></div>" +
+            "<div class=\"card\"><div class=\"row\"><span class=\"total\">Link test</span><button class=\"test\" id=\"spd\">Test speed</button></div>" +
+            "<div class=\"muted\" id=\"spdout\" style=\"margin-top:8px\">Checks raw TCP speed to this phone (does not read the files).</div></div>" +
             "<div class=\"card\" id=\"list\"><div class=\"muted\">Loading files…</div></div>" +
-            "<div class=\"hint\">Keep the sender app open. Tap a file to download. Large files continue in the background.</div>" +
+            "<div class=\"hint\">Keep the sender app open. Tap a file to download. If the link test is fast but files are slow, the file is cloud-backed — pick one stored on the phone.</div>" +
             "</div><script>" +
             "var built=false,lastBytes=0,lastTime=0;" +
             "function fmt(n){if(!n)return '0 B';var u=['B','KB','MB','GB','TB'],i=Math.floor(Math.log(n)/Math.log(1024));return (n/Math.pow(1024,i)).toFixed(i?1:0)+' '+u[i]}" +
@@ -707,6 +810,14 @@ public class LanServerPlugin extends Plugin {
             "lastBytes=s.sentBytes;lastTime=now;" +
             "document.getElementById('totalbar').style.width=(s.totalBytes?Math.min(100,s.sentBytes/s.totalBytes*100):0)+'%';}" +
             "function poll(){fetch('status',{cache:'no-store'}).then(function(r){return r.json()}).then(render).catch(function(){}).then(function(){setTimeout(poll,1000)});}" +
+            "var spdTesting=false;" +
+            "function testSpeed(){if(spdTesting)return;spdTesting=true;var out=document.getElementById('spdout');out.textContent='Testing…';var total=0,t0=Date.now(),last=0;" +
+            "fetch('speedtest?mb=24',{cache:'no-store'}).then(function(r){if(!r.body||!r.body.getReader)throw new Error('stream unsupported');var rd=r.body.getReader();" +
+            "function pump(){return rd.read().then(function(res){if(res.done){spdTesting=false;var sec=Math.max(0.2,(Date.now()-t0)/1000);out.textContent='Link: '+(total/1048576/sec).toFixed(1)+' MB/s ('+(total/1048576).toFixed(0)+' MB in '+sec.toFixed(1)+'s)';return;}" +
+            "total+=res.value.length;var now=Date.now();if(now-last>=300){last=now;out.textContent='Link: '+(total/1048576/(Math.max(0.2,(now-t0)/1000))).toFixed(1)+' MB/s';}" +
+            "return pump();});}" +
+            "return pump();}).catch(function(e){spdTesting=false;out.textContent='Speed test unavailable: '+(e&&e.message||e);});}" +
+            "document.getElementById('spd').onclick=testSpeed;" +
             "poll();</script></body></html>"
         );
     }
