@@ -345,6 +345,8 @@ public class LanServerPlugin extends Plugin {
                 serveFile(socket, method, rest.substring(3));
             } else if (rest.startsWith("/speedtest")) {
                 serveSpeedTest(socket, method, parseMegabytes(query));
+            } else if (rest.startsWith("/filetest")) {
+                serveFileTest(socket, query);
             } else {
                 writeText(socket, 404, "text/plain; charset=utf-8", "Not found");
             }
@@ -441,6 +443,58 @@ public class LanServerPlugin extends Plugin {
         } catch (IOException e) {
             // The browser stopped the test early.
         }
+    }
+
+    /**
+     * Reads the picked file on the phone for up to a few seconds, without any
+     * network traffic. A cloud-backed pick (Drive, a non-downloaded photo) has
+     * to be fetched through mobile data first, so its read speed explains a
+     * download that is slower than the raw link test.
+     */
+    private void serveFileTest(Socket socket, String query) throws IOException {
+        Entry entry = null;
+        synchronized (lock) {
+            for (Entry candidate : entries) {
+                if (entry == null || candidate.size > entry.size) entry = candidate;
+            }
+        }
+        if (entry == null) {
+            writeText(socket, 404, "application/json; charset=utf-8", "{\"error\":\"no file\"}");
+            return;
+        }
+
+        long limit = (long) parseMegabytes(query) * 1024L * 1024L;
+        long started = System.nanoTime();
+        long readTotal = 0;
+        String error = null;
+        InputStream data = null;
+        try {
+            data = openStream(entry.uri);
+            byte[] buffer = new byte[COPY_BUFFER];
+            while (readTotal < limit) {
+                int count = data.read(buffer, 0, (int) Math.min(buffer.length, limit - readTotal));
+                if (count <= 0) break;
+                readTotal += count;
+                if (System.nanoTime() - started > 12000000000L) break;
+            }
+        } catch (Exception e) {
+            error = String.valueOf(e.getMessage());
+        } finally {
+            if (data != null) {
+                try {
+                    data.close();
+                } catch (Exception ignored) {}
+            }
+        }
+
+        double seconds = Math.max(0.001, (System.nanoTime() - started) / 1e9);
+        JSObject result = new JSObject();
+        if (error != null) result.put("error", error);
+        result.put("bytes", readTotal);
+        result.put("seconds", Math.round(seconds * 1000.0) / 1000.0);
+        result.put("mbps", Math.round((readTotal / 1048576.0) / seconds * 10.0) / 10.0);
+        result.put("size", entry.size);
+        writeText(socket, 200, "application/json; charset=utf-8", result.toString());
     }
 
     private static int parseMegabytes(String query) {
@@ -792,7 +846,9 @@ public class LanServerPlugin extends Plugin {
             "<div class=\"row\" style=\"margin-top:6px\"><span class=\"muted\">Delivered</span><span class=\"muted speed\" id=\"speed\">0.0 MB/s</span></div>" +
             "<div class=\"bar\"><i id=\"totalbar\"></i></div></div>" +
             "<div class=\"card\"><div class=\"row\"><span class=\"total\">Link test</span><button class=\"test\" id=\"spd\">Test speed</button></div>" +
-            "<div class=\"muted\" id=\"spdout\" style=\"margin-top:8px\">Checks raw TCP speed to this phone (does not read the files).</div></div>" +
+            "<div class=\"muted\" id=\"spdout\" style=\"margin-top:8px\">Checks raw TCP speed to this phone (does not read the files).</div>" +
+            "<div class=\"row\" style=\"margin-top:14px\"><span class=\"total\">File read</span><button class=\"test\" id=\"ftd\">Test file</button></div>" +
+            "<div class=\"muted\" id=\"ftdout\" style=\"margin-top:8px\">Reads the first picked file on the phone (no network).</div></div>" +
             "<div class=\"card\" id=\"list\"><div class=\"muted\">Loading files…</div></div>" +
             "<div class=\"hint\">Keep the sender app open. Tap a file to download. If the link test is fast but files are slow, the file is cloud-backed — pick one stored on the phone.</div>" +
             "</div><script>" +
@@ -818,6 +874,10 @@ public class LanServerPlugin extends Plugin {
             "return pump();});}" +
             "return pump();}).catch(function(e){spdTesting=false;out.textContent='Speed test unavailable: '+(e&&e.message||e);});}" +
             "document.getElementById('spd').onclick=testSpeed;" +
+            "var ftdTesting=false;" +
+            "function testFile(){if(ftdTesting)return;ftdTesting=true;var out=document.getElementById('ftdout');out.textContent='Reading…';" +
+            "fetch('filetest?mb=16',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){ftdTesting=false;if(j.error){out.textContent='File test failed: '+j.error;return;}var speed=Number(j.mbps);var label=speed>=100?'fast (local storage)':speed.toFixed(1)+' MB/s';out.textContent='File: '+label+' ('+Math.round(j.bytes/1048576)+' MB in '+j.seconds+'s)';}).catch(function(e){ftdTesting=false;out.textContent='File test unavailable: '+(e&&e.message||e);});}" +
+            "document.getElementById('ftd').onclick=testFile;" +
             "poll();</script></body></html>"
         );
     }
