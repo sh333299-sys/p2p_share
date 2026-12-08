@@ -96,6 +96,7 @@ export default function App() {
   const filesRef = useRef([]);
   const relayActiveRef = useRef(false);
   const stopRelayRef = useRef(null);
+  const switchingToLanRef = useRef(false);
   const lanTimerRef = useRef(null);
   const lanLastRef = useRef({ bytes: 0, time: 0 });
 
@@ -613,6 +614,35 @@ export default function App() {
     }
   };
 
+  // Abort a WebRTC transfer and move straight to the native fast path. The
+  // receiver was almost certainly on the same Wi-Fi when this is called, so
+  // re-picking the files and sharing the HTTP link is 10–20x faster than the
+  // carrier-routed WebRTC connection.
+  const switchToFastMode = async () => {
+    switchingToLanRef.current = true;
+    cancelTransferRef.current = true;
+    clearPolling();
+    closeChannels();
+    closePeers();
+    isConnectedRef.current = false;
+    setIsConnected(false);
+    setLinkFailed(false);
+    setLinkRoute(null);
+    setLinkInfo(null);
+    setIsFinished(false);
+    setCurrentTransfer(null);
+    setCompletedFiles([]);
+    setRole("send");
+    roleRef.current = "send";
+    setStep("choose_mode");
+    setStatusMessage("Switch to Fast Wi-Fi");
+    try {
+      await startFastMode();
+    } finally {
+      switchingToLanRef.current = false;
+    }
+  };
+
   const proceedToGenerateOffer = async () => {
     if (files.length === 0) return;
     filesRef.current = files;
@@ -900,6 +930,7 @@ export default function App() {
     let failed = false;
 
     for (let i = 0; i < files.length; i++) {
+      if (switchingToLanRef.current) return;
       if (cancelTransferRef.current) {
         failed = true;
         break;
@@ -921,6 +952,7 @@ export default function App() {
           { name: file.name, size: file.size, id: `${Date.now()}-${i}` }
         ]);
       } catch (e) {
+        if (switchingToLanRef.current) return;
         console.error("Error sending file:", file.name, e);
         failed = true;
         setStatusMessage("Transfer interrupted.");
@@ -928,6 +960,7 @@ export default function App() {
       }
     }
 
+    if (switchingToLanRef.current) return;
     if (failed) {
       setIsFinished(false);
       return;
@@ -1245,7 +1278,7 @@ export default function App() {
               <div className="action-card" onClick={startSenderFlow}>
                 <div className="card-avatar send-avatar">📤</div>
                 <h3>Send Files</h3>
-                <p>Select files and generate an instant 4-digit code to connect</p>
+                <p>Share a fast Wi-Fi link (no app needed on the other device) or pair with a 4-digit code.</p>
                 <button type="button" className="btn btn-primary full-width">
                   Send
                 </button>
@@ -1254,7 +1287,7 @@ export default function App() {
               <div className="action-card" onClick={startReceiverFlow}>
                 <div className="card-avatar receive-avatar">📥</div>
                 <h3>Receive Files</h3>
-                <p>Enter the 4-digit code from the sender to start receiving</p>
+                <p>Open the sender's link in any browser, or enter a 4-digit code.</p>
                 <button type="button" className="btn btn-secondary full-width">
                   Receive
                 </button>
@@ -1350,20 +1383,42 @@ export default function App() {
           </div>
         )}
 
+        {/* A 4-digit connection on the same Wi-Fi can still route through the
+            carrier (Android binds WebRTC to mobile data when the phone is a
+            hotspot). Tell the sender to take the native TCP path instead. */}
+        {role === "send" && step === "transferring" && IS_NATIVE_APP && linkRoute === "internet" && (
+          <div className="lan-usb-tip" style={{ marginTop: 0, marginBottom: 16 }}>
+            <strong>Both devices on the same Wi-Fi?</strong> This 4-digit transfer is going through
+            the internet, so it is slow. Switch to <b>Fast Wi-Fi</b> — the other device just opens
+            the link in its browser.
+            <button
+              type="button"
+              className="btn btn-primary btn-sm full-width"
+              style={{ marginTop: 10 }}
+              onClick={switchToFastMode}
+            >
+              ⚡ Switch to Fast Wi-Fi
+            </button>
+          </div>
+        )}
+
         {/* ================= SENDER VIEWS ================= */}
         {/* Choose transfer mode (native app only) */}
         {role === "send" && step === "choose_mode" && (
           <div className="card">
             <h2 className="card-title">How do you want to send?</h2>
             <p className="card-subtitle">
-              Fast Wi-Fi streams over direct TCP and reaches full hotspot speed. If a download is
-              slow, the receiver page tells you whether the hotspot link or the file is the
-              bottleneck. Internet mode uses WebRTC and works across different networks.
+              <b>Fast Wi-Fi</b> is the fast path: the phone serves the files over direct TCP and the
+              other device just opens a link in its browser — no app or code needed. <b>Internet</b>
+              mode uses WebRTC and is only for devices on different networks; on the same Wi-Fi it
+              goes through your mobile data and is 10–20× slower.
             </p>
             <div className="action-cards" style={{ marginTop: "18px" }}>
               <div className="action-card" onClick={startFastMode}>
                 <div className="card-avatar send-avatar">⚡</div>
-                <h3>Fast Wi-Fi</h3>
+                <h3>
+                  Fast Wi-Fi <span className="mode-badge">Recommended</span>
+                </h3>
                 <p>
                   Up to 20+ MB/s on 5 GHz (USB tethering is fastest). The other device just opens a
                   link in its browser.
@@ -1375,7 +1430,7 @@ export default function App() {
               <div className="action-card" onClick={() => setStep("pick_files")}>
                 <div className="card-avatar receive-avatar">🌐</div>
                 <h3>Internet / WebRTC</h3>
-                <p>Works across different networks. Speed is limited by WebRTC.</p>
+                <p>Only for different networks. On the same Wi-Fi this is 10–20× slower and limited by your phone's upload.</p>
                 <button type="button" className="btn btn-secondary full-width">
                   Continue
                 </button>
@@ -1453,7 +1508,10 @@ export default function App() {
         {role === "receive" && step === "enter_code" && (
           <div className="card text-center">
             <h2 className="card-title">Enter 4-Digit Code</h2>
-            <p className="card-subtitle">Look at the sender's screen and enter the 4-digit code:</p>
+            <p className="card-subtitle">
+              Look at the sender's screen and enter the 4-digit code. If the sender gave you a
+              link or QR code instead, open that — it is much faster.
+            </p>
 
             <form onSubmit={handleConnectWithCode} className="code-entry-form">
               <input

@@ -915,6 +915,21 @@ body {
   color: #fcd34d;
 }
 
+.mode-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: #14532d;
+  border: 1px solid #22c55e;
+  color: #86efac;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
 .lan-build {
   margin-top: 10px;
   font-size: 11px;
