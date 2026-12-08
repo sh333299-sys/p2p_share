@@ -31,11 +31,11 @@ const KIND_LABELS = {
 
 export default function LanShare({ info, status, files = [], version, onStop }) {
   const [copied, setCopied] = useState(false);
+  const [selectedUrl, setSelectedUrl] = useState(null);
 
   // Prefer the live status: when USB tethering is switched on, the plugin
   // re-ranks the interfaces and promotes the USB address, and this screen
   // (plus the QR code) should follow it without a restart.
-  const url = (status && status.url) || (info && info.url) || "";
   const urls =
     (info && Array.isArray(info.urls) && info.urls.length ? info.urls : null) ||
     (status && Array.isArray(status.urls) ? status.urls : []);
@@ -43,6 +43,10 @@ export default function LanShare({ info, status, files = [], version, onStop }) 
     (status && Array.isArray(status.links) && status.links.length ? status.links : null) ||
     (info && Array.isArray(info.links) && info.links.length ? info.links : null) ||
     urls.map((candidate) => ({ url: candidate }));
+  // A manual pick wins, unless that interface disappeared.
+  const pickedUrl =
+    selectedUrl && links.some((link) => link.url === selectedUrl) ? selectedUrl : null;
+  const url = pickedUrl || (status && status.url) || (info && info.url) || "";
   const primary = links.find((link) => link.url === url) || links[0] || {};
   const usbLink = links.find((link) => link.kind === "usb");
   const usbIsPrimary = Boolean(usbLink && primary.kind === "usb");
@@ -78,6 +82,22 @@ export default function LanShare({ info, status, files = [], version, onStop }) 
       <p className="card-subtitle">
         On the other device, join the same Wi-Fi or hotspot, then open this link or scan the code:
       </p>
+
+      {links.length > 1 && (
+        <div className="lan-link-choices">
+          <span className="text-muted">Share via:</span>
+          {links.map((link) => (
+            <button
+              key={link.url}
+              type="button"
+              className={`lan-choice${link.url === url ? " is-active" : ""}`}
+              onClick={() => setSelectedUrl(link.url)}
+            >
+              {KIND_LABELS[link.kind] || "LAN"}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="lan-url-box">
         <span className="lan-kind">{KIND_LABELS[primary.kind] || "LAN"}</span>

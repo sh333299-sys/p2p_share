@@ -67,7 +67,9 @@ public class LanServerPlugin extends Plugin {
     private static final int PORT_TRIES = 20;
     private static final int REQUEST_TIMEOUT_MS = 20000;
     private static final int COPY_BUFFER = 1024 * 1024;
-    private static final int SEND_BUFFER = 2 * 1024 * 1024;
+    // A 5 GHz AC link can carry well over 20 MB/s; a 4 MB socket buffer keeps
+    // the sender ahead of Wi-Fi scheduling jitter without much memory.
+    private static final int SEND_BUFFER = 4 * 1024 * 1024;
 
     private static final class Entry {
 
@@ -974,6 +976,7 @@ public class LanServerPlugin extends Plugin {
             ".bar{height:6px;background:#1f2a44;border-radius:999px;overflow:hidden;margin-top:8px}" +
             ".bar>i{display:block;height:100%;background:#22c55e;width:0%;transition:width .25s}" +
             "a.dl{display:inline-block;margin-top:10px;background:#2563eb;color:#fff;text-decoration:none;padding:8px 14px;border-radius:10px;font-size:14px;font-weight:600}" +
+            "a.dl.turbo{background:#15803d;margin-left:8px;display:none}" +
             ".total{font-size:14px}.speed{color:#86efac}" +
             "button.test{background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer}" +
             ".hint{margin-top:18px;font-size:12px;color:#94a3b8;line-height:1.5}" +
@@ -994,7 +997,7 @@ public class LanServerPlugin extends Plugin {
             "<div class=\"row\" style=\"margin-top:14px\"><span class=\"total\">File read</span><button class=\"test\" id=\"ftd\">Test file</button></div>" +
             "<div class=\"muted\" id=\"ftdout\" style=\"margin-top:8px\">Reads the largest picked file on the phone (no network).</div></div>" +
             "<div class=\"card\" id=\"list\"><div class=\"muted\">Loading files…</div></div>" +
-            "<div class=\"hint\">Keep the sender app open. Tap a file to download. Downloads resume if the link drops. If the speed check is fast but a file is slow, the file is cloud-backed — pick one stored on the phone.</div>" +
+            "<div class=\"hint\">Keep the sender app open. Tap Download to stream a file of any size. If the speed check shows the link has headroom, a <b>⚡ Turbo</b> button appears (up to 2 GB, 4 connections). If the speed check is fast but a file is slow, the file is cloud-backed — pick one stored on the phone.</div>" +
             "</div><script>" +
             "var built=false,lastBytes=0,lastTime=0;" +
             "var BUILD='" + version + "';if(BUILD)document.getElementById('build').textContent='Build v'+BUILD;" +
@@ -1004,6 +1007,7 @@ public class LanServerPlugin extends Plugin {
             "var nm=document.createElement('div');nm.className='name';nm.textContent=f.name;var sz=document.createElement('div');sz.className='size';sz.textContent=fmt(f.size);" +
             "a.appendChild(nm);a.appendChild(sz);r.appendChild(a);" +
             "var link=document.createElement('a');link.className='dl';link.href='f/'+encodeURIComponent(f.id);link.textContent='Download';link.onclick=function(){downloading=true;};r.appendChild(link);" +
+            "if(f.size>0&&f.size<=TURBO_MAX){var tb=document.createElement('a');tb.className='dl turbo';tb.id='t_'+f.id;tb.href='f/'+encodeURIComponent(f.id);tb.title='Uses 4 connections. Fastest when the speed check shows headroom.';tb.textContent='⚡ Turbo';tb.onclick=function(e){e.preventDefault();turbo(f);};r.appendChild(tb);}" +
             "d.appendChild(r);var bar=document.createElement('div');bar.className='bar';var fill=document.createElement('i');fill.id='b_'+f.id;bar.appendChild(fill);d.appendChild(bar);list.appendChild(d);});built=true;}" +
             "document.getElementById('total').textContent=fmt(s.totalBytes);" +
             "s.files.forEach(function(f){var b=document.getElementById('b_'+f.id);if(b)b.style.width=(f.size?Math.min(100,f.sent/f.size*100):0)+'%';});" +
@@ -1011,14 +1015,17 @@ public class LanServerPlugin extends Plugin {
             "lastBytes=s.sentBytes;lastTime=now;" +
             "document.getElementById('totalbar').style.width=(s.totalBytes?Math.min(100,s.sentBytes/s.totalBytes*100):0)+'%';}" +
             "function poll(){fetch('status',{cache:'no-store'}).then(function(r){return r.json()}).then(render).catch(function(){}).then(function(){setTimeout(poll,1000)});}" +
-            "var checking=false,downloading=false;" +
+            "var checking=false,downloading=false,headroom=false,turboBusy=false,TURBO_MAX=2*1024*1024*1024;" +
+            "function turbo(f){if(turboBusy)return;var size=Number(f.size)||0;if(!window.fetch||!window.Blob||size<=0||size>TURBO_MAX){location.href='f/'+encodeURIComponent(f.id);return;}turboBusy=true;downloading=true;var btn=document.getElementById('t_'+f.id);if(btn)btn.textContent='Turbo…';var parts=4,chunk=Math.ceil(size/parts),jobs=[];" +
+            "for(var i=0;i<parts;i++){(function(i){var start=i*chunk,end=Math.min(size-1,start+chunk-1);if(start>end)return;jobs.push(fetch('f/'+encodeURIComponent(f.id),{cache:'no-store',headers:{'Range':'bytes='+start+'-'+end}}).then(function(r){if(r.status!==206&&!r.ok)throw new Error('HTTP '+r.status);return r.blob();}));})(i);}" +
+            "Promise.all(jobs).then(function(blobs){var blob=new Blob(blobs,{type:f.mimeType||'application/octet-stream'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=f.name;document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},120000);turboBusy=false;if(btn)btn.textContent='⚡ Turbo';}).catch(function(){turboBusy=false;if(btn)btn.textContent='⚡ Turbo';location.href='f/'+encodeURIComponent(f.id);});}" +
             "function fmtSpeed(m){return (Math.round(m*100)/100).toFixed(m>=10?1:2);}" +
             "function oneConn(mb){var t0=performance.now();return fetch('speedtest?mb='+mb,{cache:'no-store'}).then(function(r){return r.arrayBuffer();}).then(function(b){var sec=Math.max(0.05,(performance.now()-t0)/1000);return (b.byteLength/1048576)/sec;});}" +
             "function manyConn(count,mb){var t0=performance.now();var jobs=[];for(var i=0;i<count;i++){jobs.push(fetch('speedtest?mb='+mb,{cache:'no-store'}).then(function(r){return r.arrayBuffer();}));}return Promise.all(jobs).then(function(){var sec=Math.max(0.05,(performance.now()-t0)/1000);return (count*mb)/sec;});}" +
-            "function verdict(s,p){var box=document.getElementById('verdict');box.style.display='block';var mbps=Math.round(s*8);if(s>=15){box.className='verdict good';box.innerHTML='✅ Fast link (~'+mbps+' Mbps). Downloads should run at full speed.';}else if(p>=s*1.6){box.className='verdict warn';box.innerHTML='⚠️ One connection peaks at '+fmtSpeed(s)+' MB/s but 4 reach '+fmtSpeed(p)+' MB/s. The link has headroom — USB tethering is the fastest path.';}else{box.className='verdict bad';box.innerHTML='🐢 The Wi-Fi link is ~'+mbps+' Mbps ('+fmtSpeed(s)+' MB/s), typical of a <b>2.4 GHz hotspot</b>. For 20+ MB/s: set the hotspot to <b>5 GHz</b> (Settings → Hotspot → AP band), turn off the phone Wi-Fi, or enable <b>USB tethering</b> and open the USB address shown in the app.';}}" +
+            "function verdict(s,p){var box=document.getElementById('verdict');box.style.display='block';var mbps=Math.round(s*8);if(s>=15){box.className='verdict good';box.innerHTML='✅ Fast link (~'+mbps+' Mbps). Downloads should run at full speed.';}else if(p>=s*1.4){box.className='verdict warn';box.innerHTML='⚠️ One connection peaks at '+fmtSpeed(s)+' MB/s but 4 reach '+fmtSpeed(p)+' MB/s. The link has headroom — tap <b>⚡ Turbo</b> on a file (up to 2 GB) for the faster multi-connection download, or use USB tethering.';}else{box.className='verdict bad';box.innerHTML='🐢 The Wi-Fi link is ~'+mbps+' Mbps ('+fmtSpeed(s)+' MB/s) — <b>2.4 GHz hotspot</b> speed. Android does not let an app change the band, so open the phone hotspot settings and pick <b>5 GHz</b> (or enable USB tethering). On Windows also set the Wi-Fi adapter power saving to <b>Maximum Performance</b>. 15–20 MB/s needs 5 GHz on both ends.';}}" +
             "function runCheck(auto){if(checking)return;if(auto&&downloading){document.getElementById('spdout').textContent='Skipped while a download is running.';return;}checking=true;var out=document.getElementById('spdout');var box=document.getElementById('verdict');box.style.display='none';out.textContent='Checking this link…';var s=0,p=0;" +
             "oneConn(4).then(function(v){s=v;if(s>=15)return;out.textContent='1 connection: '+fmtSpeed(s)+' MB/s — testing 4 connections…';return manyConn(4,2).then(function(x){p=x;});})" +
-            ".then(function(){out.textContent='1 connection: '+fmtSpeed(s)+' MB/s'+(p?' · 4 connections: '+fmtSpeed(p)+' MB/s':'');verdict(s,p||s);})" +
+            ".then(function(){out.textContent='1 connection: '+fmtSpeed(s)+' MB/s'+(p?' · 4 connections: '+fmtSpeed(p)+' MB/s':'');verdict(s,p||s);headroom=!!(p&&p>=s*1.4);var tl=document.querySelectorAll('a.turbo');for(var i=0;i<tl.length;i++){tl[i].style.display=headroom?'inline-block':'none';}})" +
             ".catch(function(e){out.textContent='Speed check unavailable: '+(e&&e.message||e);})" +
             ".then(function(){checking=false;});}" +
             "document.getElementById('spd').onclick=function(){runCheck(false);};" +
